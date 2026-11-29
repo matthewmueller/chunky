@@ -218,9 +218,7 @@ func (r *Repo) Push(ctx context.Context, body io.Reader) (string, error) {
 
 // Close closes idle connections, ending any open DialStream sessions.
 func (r *Repo) Close() error {
-	if r.Client != nil {
-		r.Client.CloseIdleConnections()
-	}
+	r.Client.CloseIdleConnections()
 	return nil
 }
 
