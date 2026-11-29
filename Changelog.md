@@ -1,3 +1,7 @@
+# 0.9.1 / 2026-11-29
+
+- fix: downloading into a directory that doesn't exist yet creates it, even when every file is at the root. 0.9.0 failed with `unable to create file "go.mod": ... no such file or directory`
+
 # 0.9.0 / 2026-11-29
 
 - add: content-addressed object storage (`objects/<h[0:2]>/<h[2:]>`) with selective zstd compression, rename/duplicate deduplication, and FastCDC chunk deduplication (`64KiB–512KiB`) for files larger than `MaxChunkSize`
