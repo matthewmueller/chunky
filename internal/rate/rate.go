@@ -2,6 +2,7 @@ package rate
 
 import (
 	"context"
+	"io"
 
 	"golang.org/x/time/rate"
 )
@@ -45,4 +46,31 @@ var _ Limiter = (*unlimited)(nil)
 
 func (u *unlimited) Use(ctx context.Context, tokens int) error {
 	return nil
+}
+
+// NewReader wraps r so every Read is throttled by lim.
+func NewReader(ctx context.Context, r io.Reader, lim Limiter) io.Reader {
+	if lim == nil {
+		return r
+	}
+	if _, ok := lim.(*unlimited); ok {
+		return r
+	}
+	return &limitedReader{ctx: ctx, r: r, lim: lim}
+}
+
+type limitedReader struct {
+	ctx context.Context
+	r   io.Reader
+	lim Limiter
+}
+
+func (l *limitedReader) Read(p []byte) (int, error) {
+	n, err := l.r.Read(p)
+	if n > 0 {
+		if uerr := l.lim.Use(l.ctx, n); uerr != nil {
+			return n, uerr
+		}
+	}
+	return n, err
 }

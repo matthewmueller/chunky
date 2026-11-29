@@ -27,6 +27,7 @@ func (c *CLI) List(ctx context.Context, in *List) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 	tagMap, err := tags.ReadMap(ctx, repo)
 	if errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("cli: repo %q not found", in.Repo)

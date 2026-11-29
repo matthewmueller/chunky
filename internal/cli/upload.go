@@ -13,7 +13,6 @@ type Upload struct {
 	To          string
 	Tags        []string
 	Paths       []string
-	Cache       bool
 	LimitUpload string
 	Concurrency *int
 }
@@ -34,6 +33,7 @@ func (c *CLI) Upload(ctx context.Context, in *Upload) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
 	fsys, err := c.loadFS(in.From)
 	if err != nil {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/matryer/is"
 	"github.com/matthewmueller/chunky"
+	"github.com/matthewmueller/chunky/repos"
 	sftp_repo "github.com/matthewmueller/chunky/repos/sftp"
 	"github.com/matthewmueller/logs"
 	"github.com/matthewmueller/virt"
@@ -174,7 +175,7 @@ func TestUploadDownloadSymlink(t *testing.T) {
 	is.Equal(string(data), "to content")
 }
 
-func TestRemoveAll(t *testing.T) {
+func TestRemove(t *testing.T) {
 	is := is.New(t)
 	ctx := context.Background()
 	sftpClient, sftpCleanup, err := sftpServer(t.TempDir())
@@ -182,11 +183,11 @@ func TestRemoveAll(t *testing.T) {
 	defer sftpCleanup()
 
 	repo := sftp_repo.New(sftpClient, "")
-	is.NoErr(repo.Upload(ctx, &virt.File{Path: "tags/v1", Data: []byte("a"), Mode: 0644}))
-	is.NoErr(repo.RemoveAll("tags/v1"))
-	_, err = repo.Download(ctx, "tags/v1")
+	is.NoErr(repos.WriteFile(ctx, repo, "tags/v1", []byte("a")))
+	is.NoErr(repo.Remove(ctx, "tags/v1"))
+	_, err = repo.Open(ctx, "tags/v1")
 	is.True(errors.Is(err, fs.ErrNotExist))
 
-	// Like os.RemoveAll, a missing path is not an error
-	is.NoErr(repo.RemoveAll("tags/v1"))
+	// Removing a missing path is not an error
+	is.NoErr(repo.Remove(ctx, "tags/v1"))
 }

@@ -1,26 +1,31 @@
 package chunky
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"path"
-	"strings"
+	"slices"
+	"sync"
 	"time"
 
 	"github.com/dustin/go-humanize"
+	"github.com/matthewmueller/chunky/internal/chunker"
 	"github.com/matthewmueller/chunky/internal/chunkyignore"
 	"github.com/matthewmueller/chunky/internal/commits"
+	"github.com/matthewmueller/chunky/internal/objects"
 	"github.com/matthewmueller/chunky/internal/rate"
-	"github.com/matthewmueller/chunky/internal/sha256"
+	"github.com/matthewmueller/chunky/internal/stream"
 	"github.com/matthewmueller/chunky/internal/tags"
-	"github.com/matthewmueller/chunky/internal/uploads"
 	"github.com/matthewmueller/chunky/repos"
 	"github.com/matthewmueller/logs"
-	"github.com/matthewmueller/virt"
+	"golang.org/x/sync/errgroup"
 )
 
 type Upload struct {
@@ -31,46 +36,37 @@ type Upload struct {
 	Paths  []string
 	Ignore func(string) bool
 
-	// MaxPackSize is the maximum pack size (default: 32MiB)
-	MaxPackSize string
-	maxPackSize int
-
-	// MinChunkSize is the minimum chunk size (default: 512KiB)
+	// MinChunkSize is the minimum FastCDC chunk size (default: 64KiB)
 	MinChunkSize string
 	minChunkSize int
 
-	// MaxChunkSize is the maximum chunk size (default: 8MiB)
+	// MaxChunkSize is the maximum single-object / chunk size (default: 512KiB)
 	MaxChunkSize string
 	maxChunkSize int
 
-	// LimitUpload is the maximum upload rate (default: unlimited)
+	// LimitUpload is the maximum upload rate per second (default: unlimited)
 	LimitUpload string
 	limitUpload int
 
-	// Concurrency is the number of files to upload concurrently (default: num cpus * 2)
+	// Concurrency is the number of concurrent scan/upload workers (default: num cpus)
 	Concurrency *int
 	concurrency int
 }
 
 func (in *Upload) validate() (err error) {
-	// Required fields
 	if in.From == nil {
 		err = errors.Join(err, errors.New("missing from filesystem"))
 	}
 	if in.To == nil {
 		err = errors.Join(err, errors.New("missing to repository"))
 	}
-
-	// Default to the current user
 	if in.User == "" {
-		user, err := currentUser()
-		if err != nil {
-			return err
+		u, uerr := currentUser()
+		if uerr != nil {
+			return uerr
 		}
-		in.User = user
+		in.User = u
 	}
-
-	// Validate the tags
 	for _, tag := range in.Tags {
 		switch tag {
 		case "latest":
@@ -79,284 +75,540 @@ func (in *Upload) validate() (err error) {
 			err = errors.Join(err, errors.New("tag cannot be empty"))
 		}
 	}
-
-	// Default to the current directory
 	if len(in.Paths) == 0 {
 		in.Paths = []string{"."}
 	}
-
-	// Default to the .chunkyignore file
-	if in.Ignore == nil {
+	if in.Ignore == nil && in.From != nil {
 		in.Ignore = chunkyignore.FromFS(in.From)
 	}
 
-	// Parse the max pack size
-	if in.MaxPackSize != "" {
-		maxPackSize, err2 := humanize.ParseBytes(in.MaxPackSize)
-		if err2 != nil {
-			err = errors.Join(err, fmt.Errorf("invalid max pack size: %w", err2))
-		} else {
-			in.maxPackSize = int(maxPackSize)
-		}
-	} else {
-		in.maxPackSize = 32 * miB
-	}
-
-	// Parse the min chunk size
 	if in.MinChunkSize != "" {
-		minChunkSize, err2 := humanize.ParseBytes(in.MinChunkSize)
+		v, err2 := humanize.ParseBytes(in.MinChunkSize)
 		if err2 != nil {
 			err = errors.Join(err, fmt.Errorf("invalid min chunk size: %w", err2))
 		} else {
-			in.minChunkSize = int(minChunkSize)
+			in.minChunkSize = int(v)
 		}
 	} else {
-		in.minChunkSize = 512 * kiB
+		in.minChunkSize = int(chunker.DefaultMinSize)
 	}
 
-	// Parse the max chunk size
 	if in.MaxChunkSize != "" {
-		maxChunkSize, err2 := humanize.ParseBytes(in.MaxChunkSize)
+		v, err2 := humanize.ParseBytes(in.MaxChunkSize)
 		if err2 != nil {
 			err = errors.Join(err, fmt.Errorf("invalid max chunk size: %w", err2))
 		} else {
-			in.maxChunkSize = int(maxChunkSize)
+			in.maxChunkSize = int(v)
 		}
 	} else {
-		in.maxChunkSize = 8 * miB
+		in.maxChunkSize = int(chunker.DefaultMaxSize)
 	}
 
-	// Parse the upload limit
 	if in.LimitUpload != "" {
-		uploadLimit, err2 := humanize.ParseBytes(in.LimitUpload)
+		v, err2 := humanize.ParseBytes(in.LimitUpload)
 		if err2 != nil {
 			err = errors.Join(err, fmt.Errorf("invalid upload limit: %w", err2))
 		} else {
-			in.limitUpload = int(uploadLimit)
+			in.limitUpload = int(v)
 		}
 	} else {
-		in.limitUpload = 0 // unlimited
+		in.limitUpload = 0
 	}
 
-	// Ensure the min chunk size is less than the max chunk size
 	if in.minChunkSize > in.maxChunkSize {
 		err = errors.Join(err, errors.New("min chunk size cannot be greater than max chunk size"))
 	}
-
-	// Ensure the max pack size is greater than the max chunk size
-	if in.maxPackSize < in.maxChunkSize {
-		err = errors.Join(err, errors.New("max pack size cannot be less than max chunk size"))
+	if in.maxChunkSize > objects.MaxSize {
+		err = errors.Join(err, fmt.Errorf("max chunk size cannot exceed %d bytes", objects.MaxSize))
 	}
 
-	// Set the concurrency if provided
 	if in.Concurrency != nil {
 		in.concurrency = *in.Concurrency
-		// Uploads aren't setup for unlimited concurrency at the moment
 		if in.concurrency <= 0 {
 			err = errors.Join(err, errors.New("invalid concurrency"))
 		}
 	} else {
 		in.concurrency = DefaultConcurrency
 	}
-
 	return err
 }
 
-// Upload a directory to a repository
-func (c *Client) Upload(ctx context.Context, in *Upload) (revision string, err error) {
+// objectSource locates the raw bytes of an object in the source filesystem.
+type objectSource struct {
+	path   string
+	offset int64
+	length int
+}
+
+// Upload scans From in parallel, negotiates missing content-addressed objects,
+// streams only missing objects plus the commit to To, and updates tags.
+func (c *Client) Upload(ctx context.Context, in *Upload) (string, error) {
 	if err := in.validate(); err != nil {
 		return "", fmt.Errorf("invalid upload input: %w", err)
 	}
 	log := logs.Scope(c.log)
+	now := time.Now()
 
-	// Index the files the repo's tagged commits already have
-	index, err := indexTags(ctx, log, in.To)
+	// Scan local files in parallel using bounded scratch buffers.
+	files, sources, err := in.scan(ctx, log)
 	if err != nil {
 		return "", err
 	}
+	log.Debug("scanned files",
+		slog.Int("files", len(files)),
+		slog.Int("objects", len(sources)),
+		slog.Duration("in", time.Since(now)),
+	)
 
 	createdAt := time.Now().UTC()
 	commit := commits.New(in.User, createdAt)
+	for _, f := range files {
+		commit.Add(f)
+	}
 	commitId := commit.ID()
-
-	upload := uploads.New(log, in.To, in.concurrency)
-	upload.MaxPackSize = in.maxPackSize
-	upload.MinChunkSize = in.minChunkSize
-	upload.MaxChunkSize = in.maxChunkSize
-	upload.Limiter = rate.New(in.limitUpload)
-
-	// Chunk the files into packs, and add each file to the commit
-	if err := in.walk(log, func(fpath, fileHash string) error {
-		// Check if the file is already in the pack. This will duplicate content
-		// if the file path in the pack is different from the file path in the
-		// commit. To fix this, we also ensure the file paths are the same.
-		// TODO: We should add a way to alias files in the pack to other packs.
-		if file, ok := index[indexKey(fpath, fileHash)]; ok {
-			log.Debug("file already in repo", slog.String("path", fpath))
-			commit.Add(file)
-			return nil
-		}
-
-		// Get the file lstat
-		lstat, err := in.From.Lstat(fpath)
-		if err != nil {
-			return fmt.Errorf("unable to lstat file %q: %w", fpath, err)
-		}
-
-		// Create a reader for the file data, handling symlinks
-		reader, err := openReader(in.From, fpath, lstat)
-		if err != nil {
-			return fmt.Errorf("unable to open reader %q: %w", fpath, err)
-		}
-
-		// Add the file to the pack
-		packId, err := upload.Add(ctx, &uploads.File{
-			Reader:  reader,
-			Path:    fpath,
-			Hash:    fileHash,
-			Mode:    lstat.Mode(),
-			Size:    lstat.Size(),
-			ModTime: lstat.ModTime(),
-		})
-		if err != nil {
-			return fmt.Errorf("unable to add file %q to pack: %w", fpath, err)
-		}
-
-		log.Debug("added file to pack",
-			slog.String("commit_id", commitId),
-			slog.String("path", fpath),
-			slog.String("pack_id", packId),
-		)
-
-		// Add the file to the commit
-		commit.Add(&commits.File{
-			Path:   fpath,
-			Id:     fileHash,
-			PackId: packId,
-			Size:   uint64(lstat.Size()),
-		})
-		return nil
-	}); err != nil {
-		return "", err
-	}
-
-	// Upload any remaining files in the pack before committing
-	if err := upload.Flush(ctx); err != nil {
-		return "", fmt.Errorf("unable to flush pack before committing: %w", err)
-	}
-
-	// Upload the commit file directly
 	commitData, err := commit.Pack()
 	if err != nil {
 		return "", fmt.Errorf("unable to pack commit %q: %w", commitId, err)
 	}
-	if err := upload.Direct(ctx, &repos.File{
-		Path:    path.Join("commits", commitId),
-		Data:    commitData,
-		Mode:    0644,
-		ModTime: createdAt,
-	}); err != nil {
-		return "", fmt.Errorf("unable to upload commit %q: %w", commitId, err)
+
+	hashes := make([]string, 0, len(sources))
+	for h := range sources {
+		hashes = append(hashes, h)
+	}
+	slices.Sort(hashes)
+
+	lim := rate.New(in.limitUpload)
+
+	if pusher, ok := in.To.(repos.Pusher); ok {
+		if err := pushStream(ctx, log, in.From, pusher, hashes, sources, commitId, commitData, lim); err != nil {
+			return "", err
+		}
+	} else {
+		if err := pushDirect(ctx, log, in.From, in.To, hashes, sources, commit, commitData, lim, in.concurrency); err != nil {
+			return "", err
+		}
 	}
 
-	// Replace latest rather than append to it, so it doesn't grow with every
-	// upload. The commits already record their own history.
 	tagged := &tags.Tagged{Commit: commitId, At: createdAt, User: in.User}
-	if err := tags.Set(ctx, in.To, "latest", tagged); err != nil {
-		return "", fmt.Errorf("unable to tag commit %q as latest: %w", commitId, err)
-	}
-
-	// Append the commit to each tag's history
 	for _, name := range in.Tags {
 		if err := tags.Append(ctx, in.To, name, tagged); err != nil {
 			return "", fmt.Errorf("unable to tag commit %q as %q: %w", commitId, name, err)
 		}
 	}
-
 	return commitId, nil
 }
 
-// indexTags indexes the files in the newest commit of each of the repo's tags
-// by path and hash. Older versions aren't indexed, so their files are sent
-// again unless a tag still names them.
-func indexTags(ctx context.Context, log *slog.Logger, repo repos.Repo) (map[string]*commits.File, error) {
-	now := time.Now()
-	index := map[string]*commits.File{}
-	allTags, err := tags.ReadAll(ctx, repo)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return index, nil
-		}
-		return nil, fmt.Errorf("unable to read tags: %w", err)
-	}
-	indexed := map[string]bool{}
-	for _, tag := range allTags {
-		commitId := tag.Newest()
-		if indexed[commitId] {
-			continue
-		}
-		indexed[commitId] = true
-		commit, err := commits.Read(ctx, repo, commitId)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read commit %s for tag %q: %w", commitId, tag.Name, err)
-		}
-		for _, file := range commit.Files() {
-			index[indexKey(file.Path, file.Id)] = file
-		}
-	}
-	log.Debug("indexed tagged commits",
-		slog.Int("commits", len(indexed)),
-		slog.Int("files", len(index)),
-		slog.Duration("in", time.Since(now)),
-	)
-	return index, nil
-}
-
-func indexKey(path, hash string) string {
-	return path + ":" + hash
-}
-
-// walk the upload's files that aren't ignored, with their hashes
-func (in *Upload) walk(log *slog.Logger, fn func(fpath, hash string) error) error {
+func (in *Upload) scan(ctx context.Context, log *slog.Logger) ([]*commits.File, map[string]objectSource, error) {
+	var paths []string
+	seen := map[string]struct{}{}
 	for _, p := range in.Paths {
 		if err := fs.WalkDir(in.From, p, func(fpath string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
-			} else if in.Ignore(fpath) {
+			}
+			if in.Ignore(fpath) {
 				if d.IsDir() {
 					log.Debug("ignoring directory", slog.String("path", fpath))
 					return fs.SkipDir
 				}
 				log.Debug("ignoring file", slog.String("path", fpath))
 				return nil
-			} else if d.IsDir() {
+			}
+			if d.IsDir() {
 				return nil
 			}
-			// Hash the file into a sha256 hash, this reads the file in chunks, rather
-			// than loading the entire file into memory.
-			hash, err := sha256.HashFile(in.From, fpath, in.maxChunkSize)
-			if err != nil {
-				return fmt.Errorf("unable to hash file %q: %w", fpath, err)
+			if _, dup := seen[fpath]; dup {
+				return nil
 			}
-			return fn(fpath, hash)
+			seen[fpath] = struct{}{}
+			paths = append(paths, fpath)
+			return nil
 		}); err != nil {
-			return fmt.Errorf("unable to walk directory %q: %w", p, err)
+			return nil, nil, fmt.Errorf("unable to walk directory %q: %w", p, err)
 		}
+	}
+
+	files := make([]*commits.File, len(paths))
+	var mu sync.Mutex
+	sources := make(map[string]objectSource, len(paths))
+
+	// Reuse chunker/read scratch buffers across workers so scanning never
+	// allocates per file.
+	scratchPool := sync.Pool{
+		New: func() any {
+			b := make([]byte, in.maxChunkSize)
+			return &b
+		},
+	}
+
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.SetLimit(in.concurrency)
+
+	for i, fpath := range paths {
+		eg.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			bp := scratchPool.Get().(*[]byte)
+			defer scratchPool.Put(bp)
+
+			cf, fileSources, err := scanFile(in.From, fpath, in.minChunkSize, in.maxChunkSize, *bp)
+			if err != nil {
+				return err
+			}
+			files[i] = cf
+			if len(fileSources) > 0 {
+				mu.Lock()
+				for h, src := range fileSources {
+					if _, exists := sources[h]; !exists {
+						sources[h] = src
+					}
+				}
+				mu.Unlock()
+			}
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return nil, nil, err
+	}
+	return files, sources, nil
+}
+
+func scanFile(fsys repos.ReadFS, fpath string, minChunk, maxChunk int, scratch []byte) (*commits.File, map[string]objectSource, error) {
+	info, err := fsys.Lstat(fpath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to lstat file %q: %w", fpath, err)
+	}
+	cf := &commits.File{
+		Path:    fpath,
+		Mode:    info.Mode(),
+		Size:    info.Size(),
+		ModTime: info.ModTime().Unix(),
+	}
+
+	// Store symlinks inline without opening their targets.
+	if info.Mode()&fs.ModeSymlink != 0 {
+		link, err := fsys.Readlink(fpath)
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to read symlink %q: %w", fpath, err)
+		}
+		cf.Link = link
+		cf.Size = int64(len(link))
+		return cf, nil, nil
+	}
+
+	if info.Size() == 0 {
+		return cf, nil, nil
+	}
+
+	f, err := fsys.Open(fpath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("unable to open file %q: %w", fpath, err)
+	}
+	defer f.Close()
+
+	// Small/medium files fit in one object without chunking.
+	if info.Size() <= int64(maxChunk) {
+		n, err := io.ReadFull(f, scratch[:info.Size()])
+		if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+			return nil, nil, fmt.Errorf("unable to read file %q: %w", fpath, err)
+		}
+		data := scratch[:n]
+		cf.Size = int64(n)
+		if n == 0 {
+			return cf, nil, nil
+		}
+		h := objects.Hash(data)
+		cf.Hash = h
+		return cf, map[string]objectSource{
+			h: {path: fpath, offset: 0, length: n},
+		}, nil
+	}
+
+	// Large files are content-defined chunked in a single streaming pass.
+	ch := chunker.New(f, uint(minChunk), uint(maxChunk))
+	whole := sha256.New()
+	srcs := map[string]objectSource{}
+	var offset int64
+	for {
+		chunk, err := ch.Next(scratch)
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, nil, fmt.Errorf("unable to chunk file %q: %w", fpath, err)
+		}
+		whole.Write(chunk.Data)
+		h := objects.Hash(chunk.Data)
+		cf.Chunks = append(cf.Chunks, h)
+		if _, exists := srcs[h]; !exists {
+			srcs[h] = objectSource{path: fpath, offset: offset, length: len(chunk.Data)}
+		}
+		offset += int64(len(chunk.Data))
+	}
+	cf.Size = offset
+	cf.Hash = hex.EncodeToString(whole.Sum(nil))
+	return cf, srcs, nil
+}
+
+// fileMissing groups missing object ranges belonging to one source file so
+// each changed file is opened once and read in offset order.
+type missingChunk struct {
+	hash   string
+	offset int64
+	length int
+}
+
+func groupMissingByFile(missing []string, sources map[string]objectSource) (paths []string, grouped map[string][]missingChunk) {
+	grouped = map[string][]missingChunk{}
+	for _, h := range missing {
+		src, ok := sources[h]
+		if !ok {
+			continue
+		}
+		grouped[src.path] = append(grouped[src.path], missingChunk{
+			hash:   h,
+			offset: src.offset,
+			length: src.length,
+		})
+	}
+	paths = make([]string, 0, len(grouped))
+	for p, chunks := range grouped {
+		slices.SortFunc(chunks, func(a, b missingChunk) int {
+			if a.offset < b.offset {
+				return -1
+			}
+			if a.offset > b.offset {
+				return 1
+			}
+			return 0
+		})
+		paths = append(paths, p)
+	}
+	slices.Sort(paths)
+	return paths, grouped
+}
+
+// pushStream negotiates missing objects via Plan (1 RTT), then streams missing
+// objects and the commit manifest in a single Push request (1 RTT, O(1) RAM).
+func pushStream(
+	ctx context.Context,
+	log *slog.Logger,
+	from repos.ReadFS,
+	pusher repos.Pusher,
+	hashes []string,
+	sources map[string]objectSource,
+	commitId string,
+	commitData []byte,
+	lim rate.Limiter,
+) error {
+	now := time.Now()
+	missing, err := pusher.Plan(ctx, hashes)
+	if err != nil {
+		return fmt.Errorf("unable to plan upload: %w", err)
+	}
+	log.Debug("planned upload",
+		slog.Int("total", len(hashes)),
+		slog.Int("missing", len(missing)),
+		slog.Duration("in", time.Since(now)),
+	)
+
+	filePaths, grouped := groupMissingByFile(missing, sources)
+	pr, pw := io.Pipe()
+
+	writeErr := make(chan error, 1)
+	go func() {
+		err := writePushStream(ctx, from, filePaths, grouped, commitId, commitData, pw)
+		pw.CloseWithError(err)
+		writeErr <- err
+	}()
+
+	gotId, pushErr := pusher.Push(ctx, rate.NewReader(ctx, pr, lim))
+	// Ensure the writer goroutine unblocks if Push returns early on error.
+	pr.Close()
+	werr := <-writeErr
+	if pushErr != nil {
+		return pushErr
+	}
+	if werr != nil {
+		return werr
+	}
+	if gotId != commitId {
+		return fmt.Errorf("upload: server returned commit %q, expected %q", gotId, commitId)
 	}
 	return nil
 }
 
-// Open a file from the filesystem, handling symlinks. For symlinks, the
-// link target is the file data.
-func openReader(fsys virt.FromFS, path string, info fs.FileInfo) (io.Reader, error) {
-	if info.Mode()&fs.ModeSymlink != 0 {
-		// If the file is a symlink, read the link target
-		link, err := fsys.Readlink(path)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read symlink %q: %w", path, err)
+func writePushStream(
+	ctx context.Context,
+	from repos.ReadFS,
+	filePaths []string,
+	grouped map[string][]missingChunk,
+	commitId string,
+	commitData []byte,
+	w io.Writer,
+) error {
+	sw := stream.NewWriter(w)
+	var buf []byte
+	for _, fpath := range filePaths {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		return strings.NewReader(link), nil
+		if err := readChunks(from, fpath, grouped[fpath], &buf, func(hash string, raw []byte) error {
+			return sw.WriteFrame(stream.KindObject, hash, objects.Encode(raw))
+		}); err != nil {
+			return err
+		}
 	}
-	// Otherwise, read the file data
-	return fsys.Open(path)
+	return sw.WriteFrame(stream.KindCommit, commitId, commitData)
+}
+
+// pushDirect uploads directly to a non-Pusher Repo (local or sftp).
+func pushDirect(
+	ctx context.Context,
+	log *slog.Logger,
+	from repos.ReadFS,
+	to repos.Repo,
+	hashes []string,
+	sources map[string]objectSource,
+	commit *commits.Commit,
+	commitData []byte,
+	lim rate.Limiter,
+	concurrency int,
+) error {
+	if err := repos.Init(ctx, to); err != nil {
+		return err
+	}
+
+	missing, err := findMissingDirect(ctx, log, to, hashes)
+	if err != nil {
+		return err
+	}
+
+	filePaths, grouped := groupMissingByFile(missing, sources)
+	eg, gctx := errgroup.WithContext(ctx)
+	eg.SetLimit(concurrency)
+
+	for _, fpath := range filePaths {
+		chunks := grouped[fpath]
+		eg.Go(func() error {
+			var buf []byte
+			return readChunks(from, fpath, chunks, &buf, func(hash string, raw []byte) error {
+				encoded := objects.Encode(raw)
+				return to.Write(gctx, objects.Path(hash), rate.NewReader(gctx, bytes.NewReader(encoded), lim))
+			})
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return err
+	}
+
+	commitId := commit.ID()
+	if err := to.Write(ctx, path.Join("commits", commitId), rate.NewReader(ctx, bytes.NewReader(commitData), lim)); err != nil {
+		return fmt.Errorf("unable to upload commit %q: %w", commitId, err)
+	}
+	tagged := &tags.Tagged{Commit: commitId, At: commit.CreatedAt(), User: commit.User()}
+	if err := tags.Set(ctx, to, "latest", tagged); err != nil {
+		return fmt.Errorf("unable to tag commit %q as latest: %w", commitId, err)
+	}
+	return nil
+}
+
+type localToucher interface {
+	Touch(ctx context.Context, fpath string) error
+}
+
+// findMissingDirect checks object presence directly when to is local (fast Stat),
+// or falls back to reading tagged commits for remote dumb stores (like SFTP) to
+// avoid thousands of Stat round trips.
+func findMissingDirect(ctx context.Context, log *slog.Logger, to repos.Repo, hashes []string) ([]string, error) {
+	if t, isLocal := to.(localToucher); isLocal {
+		var missing []string
+		for _, h := range hashes {
+			objPath := objects.Path(h)
+			if _, err := to.Stat(ctx, objPath); nil == err {
+				t.Touch(ctx, objPath)
+				continue
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return nil, err
+			}
+			missing = append(missing, h)
+		}
+		return missing, nil
+	}
+
+	known := map[string]struct{}{}
+	allTags, err := tags.ReadAll(ctx, to)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("unable to read tags: %w", err)
+	}
+	seenCommits := map[string]bool{}
+	for _, tag := range allTags {
+		if len(tag.History) == 0 {
+			continue
+		}
+		cid := tag.Newest()
+		if seenCommits[cid] {
+			continue
+		}
+		seenCommits[cid] = true
+		c, err := commits.Read(ctx, to, cid)
+		if err != nil {
+			return nil, fmt.Errorf("unable to read commit %s for tag %q: %w", cid, tag.Name, err)
+		}
+		for _, f := range c.Files() {
+			for _, h := range f.ObjectHashes() {
+				known[h] = struct{}{}
+			}
+		}
+	}
+	log.Debug("indexed tagged commits", slog.Int("commits", len(seenCommits)), slog.Int("objects", len(known)))
+
+	var missing []string
+	for _, h := range hashes {
+		if _, ok := known[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+	return missing, nil
+}
+
+// readChunks opens fpath once and reads each requested (offset, length) range
+// in ascending offset order, invoking fn with the raw bytes.
+func readChunks(fsys repos.ReadFS, fpath string, chunks []missingChunk, buf *[]byte, fn func(hash string, raw []byte) error) error {
+	f, err := fsys.Open(fpath)
+	if err != nil {
+		return fmt.Errorf("unable to open %q: %w", fpath, err)
+	}
+	defer f.Close()
+
+	seeker, canSeek := f.(io.Seeker)
+	var pos int64
+	for _, ch := range chunks {
+		if ch.offset != pos {
+			if canSeek {
+				if _, err := seeker.Seek(ch.offset, io.SeekStart); err != nil {
+					return fmt.Errorf("unable to seek %q to %d: %w", fpath, ch.offset, err)
+				}
+			} else {
+				if _, err := io.CopyN(io.Discard, f, ch.offset-pos); err != nil {
+					return fmt.Errorf("unable to skip %q to %d: %w", fpath, ch.offset, err)
+				}
+			}
+			pos = ch.offset
+		}
+		if cap(*buf) < ch.length {
+			*buf = make([]byte, ch.length)
+		}
+		raw := (*buf)[:ch.length]
+		if _, err := io.ReadFull(f, raw); err != nil {
+			return fmt.Errorf("unable to read %q at %d: %w", fpath, ch.offset, err)
+		}
+		pos += int64(ch.length)
+		if err := fn(ch.hash, raw); err != nil {
+			return err
+		}
+	}
+	return nil
 }

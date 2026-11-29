@@ -29,6 +29,7 @@ func (c *CLI) Tag(ctx context.Context, in *Tag) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 	if in.Delete {
 		return c.chunky.DeleteTag(ctx, &chunky.DeleteTag{Repo: repo, Tag: in.Tag})
 	}

@@ -29,6 +29,7 @@ func (c *CLI) Show(ctx context.Context, in *Show) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
 	// Write the commit
 	tagMap, err := tags.ReadMap(ctx, repo)
