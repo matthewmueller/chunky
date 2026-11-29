@@ -19,7 +19,7 @@ import (
 const kiB = 1024
 const miB = 1024 * kiB
 
-// DefaultConcurrency returns the default number of concurrent downloads
+// DefaultConcurrency is the default number of concurrent uploads
 var DefaultConcurrency = runtime.NumCPU() * 2
 
 func New(log *slog.Logger) *Client {

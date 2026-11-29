@@ -3,6 +3,7 @@ package chunky
 import (
 	"context"
 	"errors"
+	"runtime"
 
 	"github.com/dustin/go-humanize"
 	"github.com/matthewmueller/chunky/internal/downloads"
@@ -20,7 +21,7 @@ type Download struct {
 	limitDownload int
 
 	// Concurrency is the number of packs to download concurrently, each
-	// holding about a pack in memory (default: num cpus * 2)
+	// holding about a pack in memory (default: num cpus)
 	Concurrency *int
 	concurrency int
 }
@@ -56,7 +57,8 @@ func (in *Download) validate() (err error) {
 			err = errors.Join(err, errors.New("invalid concurrency"))
 		}
 	} else {
-		in.concurrency = DefaultConcurrency
+		// Unpacking is what takes the time, and it's bound by the cpus
+		in.concurrency = runtime.NumCPU()
 	}
 
 	return err
