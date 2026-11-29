@@ -126,7 +126,7 @@ func (c *Commit) File(fpath string) (*File, bool) {
 type commitState struct {
 	ID        string    `json:"id,omitempty"`
 	User      string    `json:"user,omitempty"`
-	CreatedAt time.Time `json:"created_at,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
 	Checksum  string    `json:"checksum,omitempty"`
 	Size      uint64    `json:"size,omitempty"`
 	Files     []*File   `json:"files,omitempty"`

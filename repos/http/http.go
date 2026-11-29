@@ -526,7 +526,7 @@ type dirEntry struct {
 	EntryName string    `json:"name"`
 	EntryDir  bool      `json:"dir,omitempty"`
 	EntrySize int64     `json:"size,omitempty"`
-	EntryTime time.Time `json:"mod_time,omitempty"`
+	EntryTime time.Time `json:"mod_time"`
 }
 
 var _ fs.DirEntry = (*dirEntry)(nil)

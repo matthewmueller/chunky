@@ -43,7 +43,7 @@ func Read(ctx context.Context, repo repos.Repo, name string) (*Tag, error) {
 		return nil, err
 	}
 	tag := &Tag{Name: name}
-	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+	for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
 		if line == "" {
 			continue
 		}
