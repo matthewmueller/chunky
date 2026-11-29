@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"strconv"
 
 	"github.com/klauspost/compress/zstd"
@@ -138,18 +139,6 @@ func (p *Pack) Chunks() []*Chunk {
 	return p.chunks
 }
 
-func (p *Pack) Print(w io.StringWriter) {
-	for _, chunk := range p.chunks {
-		chunk.Print(w)
-	}
-}
-
-func (p *Pack) String() string {
-	var buf bytes.Buffer
-	p.Print(&buf)
-	return buf.String()
-}
-
 func (p *Pack) Encode(w io.Writer) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
@@ -163,21 +152,38 @@ func (p *Pack) Length() int {
 
 // Unpack reads a pack from a byte slice
 func Unpack(data []byte) (*Pack, error) {
-	reader, err := zstd.NewReader(bytes.NewReader(data))
-	if err != nil {
-		return nil, err
-	}
 	pack := New()
-	dec := gob.NewDecoder(reader)
-	for {
-		var chunk Chunk
-		if err := dec.Decode(&chunk); err != nil {
-			if err == io.EOF {
-				break
-			}
-			return nil, fmt.Errorf("packs: unable to decode chunk %w", err)
+	for chunk, err := range Chunks(data) {
+		if err != nil {
+			return nil, err
 		}
-		pack.Add(&chunk)
+		pack.Add(chunk)
 	}
 	return pack, nil
+}
+
+// Chunks reads a pack's chunks one at a time, in the order they were added,
+// without holding the unpacked pack in memory
+func Chunks(data []byte) iter.Seq2[*Chunk, error] {
+	return func(yield func(*Chunk, error) bool) {
+		reader, err := zstd.NewReader(bytes.NewReader(data))
+		if err != nil {
+			yield(nil, fmt.Errorf("packs: unable to create zstd reader %w", err))
+			return
+		}
+		defer reader.Close()
+		dec := gob.NewDecoder(reader)
+		for {
+			var chunk Chunk
+			if err := dec.Decode(&chunk); err != nil {
+				if err != io.EOF {
+					yield(nil, fmt.Errorf("packs: unable to decode chunk %w", err))
+				}
+				return
+			}
+			if !yield(&chunk, nil) {
+				return
+			}
+		}
+	}
 }

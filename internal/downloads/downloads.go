@@ -6,25 +6,34 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
+	"time"
 
 	"github.com/matthewmueller/chunky/internal/batch"
 	"github.com/matthewmueller/chunky/internal/commits"
 	"github.com/matthewmueller/chunky/internal/packs"
+	"github.com/matthewmueller/chunky/internal/rate"
 	"github.com/matthewmueller/chunky/internal/sha256"
 	"github.com/matthewmueller/chunky/repos"
+	"github.com/matthewmueller/logs"
 )
 
-func New(pr packs.Reader, concurrency int) *Downloader {
+func New(log *slog.Logger, concurrency int) *Downloader {
 	return &Downloader{
-		pr:    pr,
-		batch: batch.New(concurrency),
+		// By default, don't limit the download rate
+		Limiter: rate.New(0),
+		log:     log,
+		batch:   batch.New(concurrency),
 	}
 }
 
 type Downloader struct {
-	pr    packs.Reader
+	Limiter rate.Limiter
+
+	log   *slog.Logger
 	batch *batch.Batch
 }
 
@@ -36,12 +45,12 @@ func (d *Downloader) Download(ctx context.Context, from repos.Repo, revision str
 		return fmt.Errorf("downloads: unable to load commit %q: %w", revision, err)
 	}
 
-	// Batch the downloads
-	for _, file := range commit.Files() {
+	// Download pack by pack, so each pack is read once and then dropped
+	for _, pack := range commit.Packs() {
 		if err := d.batch.Add(ctx, func(ctx context.Context) error {
-			return d.downloadFile(ctx, from, to, file)
+			return d.downloadPack(ctx, from, to, pack)
 		}); err != nil {
-			return fmt.Errorf("downloads: unable to download file from batch %q: %w", file.Path, err)
+			return fmt.Errorf("downloads: unable to download pack from batch %q: %w", pack.ID, err)
 		}
 	}
 
@@ -53,19 +62,55 @@ func (d *Downloader) Download(ctx context.Context, from repos.Repo, revision str
 	return nil
 }
 
-func (d *Downloader) downloadFile(ctx context.Context, from repos.Repo, to repos.FS, cf *commits.File) error {
-	// Load the pack that contains the file chunk
-	pack, err := d.pr.Read(ctx, from, cf.PackId)
+// downloadPack reads the pack once, writing the commit's files in it as they
+// go by
+func (d *Downloader) downloadPack(ctx context.Context, from repos.Repo, to repos.FS, cp *commits.Pack) error {
+	wanted := map[string]bool{}
+	for _, cf := range cp.Files {
+		wanted[cf.Path] = true
+	}
+	data, err := d.readPack(ctx, from, cp.ID)
 	if err != nil {
-		return fmt.Errorf("cli: unable to download pack %q: %w", cf.PackId, err)
+		return err
 	}
-
-	// Find the file chunk within the pack
-	fc, ok := pack.Chunk(cf.Path)
-	if !ok {
-		return fmt.Errorf("cli: unable to find file %q in pack %q", cf.Path, cf.PackId)
+	for fc, err := range packs.Chunks(data) {
+		if err != nil {
+			return fmt.Errorf("cli: unable to read pack %q: %w", cp.ID, err)
+		}
+		if !wanted[fc.Path] {
+			continue
+		}
+		delete(wanted, fc.Path)
+		if err := d.downloadFile(ctx, from, to, fc); err != nil {
+			return err
+		}
 	}
+	for path := range wanted {
+		return fmt.Errorf("cli: unable to find file %q in pack %q", path, cp.ID)
+	}
+	return nil
+}
 
+// readPack downloads a pack, still packed
+func (d *Downloader) readPack(ctx context.Context, repo repos.Repo, packId string) ([]byte, error) {
+	log := logs.Scope(d.log)
+	now := time.Now()
+	packFile, err := repos.Download(ctx, repo, path.Join("packs", packId))
+	if err != nil {
+		return nil, fmt.Errorf("cli: unable to download pack %q: %w", packId, err)
+	}
+	if err := d.Limiter.Use(ctx, len(packFile.Data)); err != nil {
+		return nil, err
+	}
+	log.Debug("downloaded pack",
+		slog.String("path", packFile.Path),
+		slog.Int("size", len(packFile.Data)),
+		slog.Duration("time", time.Since(now)),
+	)
+	return packFile.Data, nil
+}
+
+func (d *Downloader) downloadFile(ctx context.Context, from repos.Repo, to repos.FS, fc *packs.Chunk) error {
 	if fc.Mode&fs.ModeSymlink != 0 {
 		if err := to.WriteFile(fc.Path, []byte(fc.Data), fc.Mode); err != nil {
 			if errors.Is(err, fs.ErrExist) {
@@ -118,19 +163,20 @@ func (d *Downloader) Cat(ctx context.Context, w io.Writer, repo repos.Repo, revi
 		return fmt.Errorf("downloads: unable to find file %q in commit %q", path, revision)
 	}
 
-	// Load the pack that contains the file chunk
-	pack, err := d.pr.Read(ctx, repo, cf.PackId)
+	// Find the file chunk within its pack
+	data, err := d.readPack(ctx, repo, cf.PackId)
 	if err != nil {
-		return fmt.Errorf("cli: unable to download pack %q: %w", cf.PackId, err)
+		return err
 	}
-
-	// Find the file chunk within the pack
-	fc, ok := pack.Chunk(cf.Path)
-	if !ok {
-		return fmt.Errorf("cli: unable to find file %q in pack %q", cf.Path, cf.PackId)
+	for fc, err := range packs.Chunks(data) {
+		if err != nil {
+			return fmt.Errorf("cli: unable to read pack %q: %w", cf.PackId, err)
+		}
+		if fc.Path == cf.Path {
+			return d.writeFile(ctx, repo, w, fc)
+		}
 	}
-
-	return d.writeFile(ctx, repo, w, fc)
+	return fmt.Errorf("cli: unable to find file %q in pack %q", cf.Path, cf.PackId)
 }
 
 // Write file data to a writer, downloading chunks as necessary and checking hashes
@@ -149,21 +195,34 @@ func (d *Downloader) writeFile(ctx context.Context, repo repos.Repo, w io.Writer
 		return nil
 	}
 
-	// Write the chunks one-by-one to the writer
-	for _, ref := range fc.Refs {
-		pack, err := d.pr.Read(ctx, repo, ref.Pack)
+	// A file's chunks are in the order they were packed, so each of its packs
+	// is read once, writing the file's chunks as they go by
+	refs := fc.Refs
+	for len(refs) > 0 {
+		packId := refs[0].Pack
+		data, err := d.readPack(ctx, repo, packId)
 		if err != nil {
-			return fmt.Errorf("cli: unable to download pack %q: %w", ref.Pack, err)
+			return err
 		}
-		bc, ok := pack.Chunk(ref.Hash)
-		if !ok {
-			return fmt.Errorf("cli: unable to find chunk %q in pack %q", ref.Hash, ref.Pack)
+		for bc, err := range packs.Chunks(data) {
+			if err != nil {
+				return fmt.Errorf("cli: unable to read pack %q: %w", packId, err)
+			}
+			if bc.Path != "" || bc.Hash != refs[0].Hash {
+				continue
+			}
+			if _, err := w.Write(bc.Data); err != nil {
+				return fmt.Errorf("cli: unable to write file %q: %w", fc.Path, err)
+			}
+			if _, err := hash.Write(bc); err != nil {
+				return fmt.Errorf("cli: unable to hash blob %q: %w", bc.Hash, err)
+			}
+			if refs = refs[1:]; len(refs) == 0 || refs[0].Pack != packId {
+				break
+			}
 		}
-		if _, err := w.Write(bc.Data); err != nil {
-			return fmt.Errorf("cli: unable to write file %q: %w", fc.Path, err)
-		}
-		if _, err := hash.Write(bc); err != nil {
-			return fmt.Errorf("cli: unable to hash blob %q: %w", ref.Hash, err)
+		if len(refs) > 0 && refs[0].Pack == packId {
+			return fmt.Errorf("cli: unable to find chunk %q in pack %q", refs[0].Hash, packId)
 		}
 	}
 

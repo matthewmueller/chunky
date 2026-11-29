@@ -7,8 +7,6 @@ import (
 
 	"github.com/dustin/go-humanize"
 	"github.com/matthewmueller/chunky/internal/downloads"
-	"github.com/matthewmueller/chunky/internal/lru"
-	"github.com/matthewmueller/chunky/internal/packs"
 	"github.com/matthewmueller/chunky/internal/rate"
 	"github.com/matthewmueller/chunky/repos"
 )
@@ -18,10 +16,6 @@ type Cat struct {
 	To       io.Writer
 	Revision string
 	Path     string
-
-	// MaxCacheSize is the maximum size of the LRU for caching packs (default: 512MiB)
-	MaxCacheSize string
-	maxCacheSize int
 
 	// LimitDownload is the maximum download speed per second (default: unlimited)
 	LimitDownload string
@@ -45,17 +39,6 @@ func (in *Cat) validate() (err error) {
 	}
 	if in.Path == "" {
 		err = errors.Join(err, errors.New("missing 'path'"))
-	}
-
-	if in.MaxCacheSize != "" {
-		maxCacheSize, err2 := humanize.ParseBytes(in.MaxCacheSize)
-		if err2 != nil {
-			err = errors.Join(err, errors.New("invalid max cache size"))
-		} else {
-			in.maxCacheSize = int(maxCacheSize)
-		}
-	} else {
-		in.maxCacheSize = 512 * miB
 	}
 
 	if in.LimitDownload != "" {
@@ -88,14 +71,7 @@ func (c *Client) Cat(ctx context.Context, in *Cat) error {
 		return err
 	}
 
-	// Create a cached pack reader with the specified max cache size
-	pr := packs.NewCachedReader(c.log, lru.New[*packs.Pack](c.log, in.maxCacheSize))
-
-	// Set the download limit if provided
-	if in.LimitDownload != "" {
-		pr.Limiter = rate.New(in.limitDownload)
-	}
-
-	download := downloads.New(pr, in.concurrency)
+	download := downloads.New(c.log, in.concurrency)
+	download.Limiter = rate.New(in.limitDownload)
 	return download.Cat(ctx, in.To, in.From, in.Revision, in.Path)
 }

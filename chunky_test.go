@@ -1,9 +1,11 @@
 package chunky_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io/fs"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,6 +117,67 @@ func TestLargeSmallFile(t *testing.T) {
 	is.Equal(stat.Size(), int64(len(smallData)))
 	is.Equal(stat.Mode(), fs.FileMode(0644))
 	is.True(stat.ModTime().After(modTime))
+}
+
+func TestAcrossPacks(t *testing.T) {
+	is := is.New(t)
+	chky := chunky.New(logs.Default())
+	ctx := context.Background()
+
+	// Chunks that all differ, and chunks that are all the same
+	randomData := make([]byte, 3*mib)
+	rand.NewChaCha8([32]byte{}).Read(randomData)
+	repeatData := makeData(2 * mib)
+	from := virt.Tree{
+		"random.bin": &virt.File{Data: randomData, Mode: 0644},
+		"repeat.bin": &virt.File{Data: repeatData, Mode: 0644},
+		"small.txt":  &virt.File{Data: []byte("small"), Mode: 0644},
+	}
+	hostDir := t.TempDir()
+	host := local.New(virt.OS(hostDir))
+	upload := func() {
+		_, err := chky.Upload(ctx, &chunky.Upload{
+			From:         from,
+			To:           host,
+			MaxPackSize:  "512KiB",
+			MinChunkSize: "64KiB",
+			MaxChunkSize: "256KiB",
+		})
+		is.NoErr(err)
+	}
+	upload()
+	// Each large file's chunks are spread over several packs
+	is.True(countPacks(t, hostDir) > 8)
+	// The first upload's packs still hold the large files
+	from["small.txt"].Data = []byte("small2")
+	upload()
+
+	dir := t.TempDir()
+	err := chky.Download(ctx, &chunky.Download{
+		From:     host,
+		To:       virt.OS(dir),
+		Revision: "latest",
+	})
+	is.NoErr(err)
+	data, err := os.ReadFile(filepath.Join(dir, "random.bin"))
+	is.NoErr(err)
+	is.True(bytes.Equal(data, randomData))
+	data, err = os.ReadFile(filepath.Join(dir, "repeat.bin"))
+	is.NoErr(err)
+	is.True(bytes.Equal(data, repeatData))
+	data, err = os.ReadFile(filepath.Join(dir, "small.txt"))
+	is.NoErr(err)
+	is.Equal(string(data), "small2")
+
+	out := new(bytes.Buffer)
+	err = chky.Cat(ctx, &chunky.Cat{
+		From:     host,
+		To:       out,
+		Revision: "latest",
+		Path:     "random.bin",
+	})
+	is.NoErr(err)
+	is.True(bytes.Equal(out.Bytes(), randomData))
 }
 
 func TestPaths(t *testing.T) {
