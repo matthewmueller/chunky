@@ -8,10 +8,13 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/matthewmueller/chunky/repos"
 	"github.com/matthewmueller/virt"
@@ -23,13 +26,23 @@ const modeHeader = "Chunky-Mode"
 // New creates a repository that reads and writes files served by Handler at
 // url
 func New(url string) *Repo {
-	return &Repo{http.DefaultClient, strings.TrimSuffix(url, "/")}
+	return &Repo{url: strings.TrimSuffix(url, "/")}
 }
 
 type Repo struct {
-	// Client sends the requests (default: http.DefaultClient)
+	// Client sends the requests, instead of a client built from Dial and
+	// MaxConns
 	Client *http.Client
+	// Dial opens a stream to a server running ServeStream, e.g. an ssh
+	// session's stdin and stdout, in place of a TCP connection to url's host.
+	// Each stream carries one request at a time.
+	Dial func(ctx context.Context) (io.ReadWriteCloser, error)
+	// MaxConns limits the connections open at once (default: unlimited)
+	MaxConns int
+
 	url    string
+	once   sync.Once
+	client *http.Client
 }
 
 var _ repos.Repo = (*Repo)(nil)
@@ -98,8 +111,35 @@ func (r *Repo) RemoveAll(fpath string) error {
 	return nil
 }
 
+// Close closes the idle connections, which ends their ServeStream on the
+// server
 func (r *Repo) Close() error {
+	r.httpClient().CloseIdleConnections()
 	return nil
+}
+
+func (r *Repo) httpClient() *http.Client {
+	r.once.Do(func() {
+		if r.Client != nil {
+			r.client = r.Client
+			return
+		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.MaxConnsPerHost = r.MaxConns
+		if r.Dial != nil {
+			// The stream already leads to the server
+			transport.Proxy = nil
+			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				stream, err := r.Dial(ctx)
+				if err != nil {
+					return nil, err
+				}
+				return streamConn{stream}, nil
+			}
+		}
+		r.client = &http.Client{Transport: transport}
+	})
+	return r.client
 }
 
 func (r *Repo) fileUrl(fpath string) string {
@@ -116,7 +156,7 @@ type response struct {
 
 // do sends the request, mapping a missing file to fs.ErrNotExist
 func (r *Repo) do(req *http.Request) (*response, error) {
-	res, err := r.Client.Do(req)
+	res, err := r.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -216,3 +256,72 @@ func uploadFile(r *http.Request, repo repos.Repo, fpath string) error {
 		Mode: fs.FileMode(mode) & (fs.ModeDir | fs.ModePerm),
 	})
 }
+
+// ServeStream serves the repository to a Repo with Dial over one stream, e.g.
+// stdin and stdout, until the stream ends or ctx is canceled
+func ServeStream(ctx context.Context, repo repos.Repo, r io.Reader, w io.Writer) error {
+	listener := &streamListener{stream: &stream{Reader: r, Writer: w, done: make(chan struct{})}}
+	server := &http.Server{
+		Handler:     Handler(repo),
+		BaseContext: func(net.Listener) context.Context { return ctx },
+	}
+	stop := context.AfterFunc(ctx, func() { server.Close() })
+	defer stop()
+	err := server.Serve(listener)
+	switch {
+	case errors.Is(err, net.ErrClosed):
+		return nil
+	case errors.Is(err, http.ErrServerClosed):
+		return ctx.Err()
+	}
+	return fmt.Errorf("http: unable to serve the stream: %w", err)
+}
+
+// stream joins a reader and writer. Closing it leaves them open and only
+// reports that the server is done with them.
+type stream struct {
+	io.Reader
+	io.Writer
+	once sync.Once
+	done chan struct{}
+}
+
+func (s *stream) Close() error {
+	s.once.Do(func() { close(s.done) })
+	return nil
+}
+
+// streamListener accepts its one connection, then waits for it to close
+type streamListener struct {
+	stream   *stream
+	accepted bool
+}
+
+func (l *streamListener) Accept() (net.Conn, error) {
+	if !l.accepted {
+		l.accepted = true
+		return streamConn{l.stream}, nil
+	}
+	<-l.stream.done
+	return nil, net.ErrClosed
+}
+
+func (l *streamListener) Close() error   { return l.stream.Close() }
+func (l *streamListener) Addr() net.Addr { return streamAddr{} }
+
+// streamConn is a stream as the net.Conn that net/http reads and writes.
+// Streams have no deadlines.
+type streamConn struct {
+	io.ReadWriteCloser
+}
+
+func (streamConn) LocalAddr() net.Addr              { return streamAddr{} }
+func (streamConn) RemoteAddr() net.Addr             { return streamAddr{} }
+func (streamConn) SetDeadline(time.Time) error      { return nil }
+func (streamConn) SetReadDeadline(time.Time) error  { return nil }
+func (streamConn) SetWriteDeadline(time.Time) error { return nil }
+
+type streamAddr struct{}
+
+func (streamAddr) Network() string { return "stream" }
+func (streamAddr) String() string  { return "stream" }

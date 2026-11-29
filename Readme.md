@@ -93,6 +93,19 @@ http.Handle("/repo/", http.StripPrefix("/repo", http_repo.Handler(repo)))
 repo := http_repo.New("https://example.com/repo")
 ```
 
+Or serve it over any stream, like an ssh session's stdin and stdout. The client dials a stream per connection, so it runs a server per stream:
+
+```go
+// On the host, e.g. as the command each ssh session runs
+http_repo.ServeStream(ctx, repo, os.Stdin, os.Stdout)
+
+// On the client
+repo := http_repo.New("http://host")
+repo.Dial = func(ctx context.Context) (io.ReadWriteCloser, error) { ... }
+repo.MaxConns = 4
+defer repo.Close() // ends the streams
+```
+
 New backends implement `repos.Repo`:
 
 ```go

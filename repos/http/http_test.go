@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/matthewmueller/chunky/repos/local"
 	"github.com/matthewmueller/logs"
 	"github.com/matthewmueller/virt"
+	"golang.org/x/sync/errgroup"
 )
 
 func httpServer(t testing.TB, dir string) *httptest.Server {
@@ -125,4 +127,50 @@ func TestRemoveAll(t *testing.T) {
 	is.NoErr(err)
 	res.Body.Close()
 	is.Equal(res.StatusCode, http.StatusMethodNotAllowed)
+}
+
+func TestStream(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	log := logs.Default()
+	host := local.New(virt.OS(t.TempDir()))
+
+	// Each stream is a net.Pipe served by its own ServeStream, like an ssh
+	// session running a server on the host
+	streams := new(errgroup.Group)
+	repo := http_repo.New("http://chunky")
+	repo.MaxConns = 2
+	repo.Dial = func(context.Context) (io.ReadWriteCloser, error) {
+		client, server := net.Pipe()
+		streams.Go(func() error { return http_repo.ServeStream(ctx, host, server, server) })
+		return client, nil
+	}
+
+	from := virt.Tree{
+		"a.txt":     &virt.File{Data: []byte("a"), Mode: 0644},
+		"dir/b.txt": &virt.File{Data: []byte("b"), Mode: 0755},
+	}
+	chky := chunky.New(log)
+	revision, err := chky.Upload(ctx, &chunky.Upload{From: from, To: repo})
+	is.NoErr(err)
+	is.True(revision != "")
+
+	toFs := virt.OS(t.TempDir())
+	err = chky.Download(ctx, &chunky.Download{From: repo, To: toFs, Revision: revision})
+	is.NoErr(err)
+	data, err := fs.ReadFile(toFs, "dir/b.txt")
+	is.NoErr(err)
+	is.Equal(string(data), "b")
+
+	des, err := repo.ReadDir("commits")
+	is.NoErr(err)
+	is.Equal(len(des), 1)
+
+	is.NoErr(repo.RemoveAll("tags/latest"))
+	_, err = repo.Download(ctx, "tags/latest")
+	is.True(errors.Is(err, fs.ErrNotExist))
+
+	// Close ends every stream, so each ServeStream returns
+	is.NoErr(repo.Close())
+	is.NoErr(streams.Wait())
 }
