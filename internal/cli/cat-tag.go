@@ -26,12 +26,13 @@ func (c *CLI) CatTag(ctx context.Context, in *CatTag) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
-	file, err := repos.Download(ctx, repo, path.Join("tags", in.Tag))
+	data, err := repos.ReadFile(ctx, repo, path.Join("tags", in.Tag))
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintln(c.Stdout, string(file.Data))
+	fmt.Fprintln(c.Stdout, string(data))
 	return nil
 }

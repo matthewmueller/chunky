@@ -7,30 +7,29 @@ import (
 )
 
 var pol = chunker.Pol(0x3DA3358B4DC173)
-var MinSize uint = chunker.MinSize
-var MaxSize uint = chunker.MaxSize
 
-func New(r io.Reader, minSize, maxSize uint) Chunker {
-	return &defaultChunker{
-		chunker.New(r, pol, chunker.WithBoundaries(minSize, maxSize)),
+// DefaultMinSize and DefaultMaxSize bound FastCDC chunks for files larger than
+// DefaultMaxSize, keeping per-object memory low and enabling chunk dedup.
+const (
+	DefaultMinSize uint = 64 * 1024
+	DefaultMaxSize uint = 512 * 1024
+)
+
+// New returns a content-defined chunker over r with the given min/max chunk bounds.
+func New(r io.Reader, minSize, maxSize uint) *Chunker {
+	return &Chunker{
+		ch: chunker.New(r, pol, chunker.WithBoundaries(minSize, maxSize)),
 	}
 }
 
 type Chunk = chunker.Chunk
 
-type Chunker interface {
-	Chunk() (Chunk, error)
-}
-
-type defaultChunker struct {
+// Chunker wraps restic/chunker so callers can pass a reusable scratch buffer.
+type Chunker struct {
 	ch *chunker.Chunker
 }
 
-func (c *defaultChunker) Chunk() (Chunk, error) {
-	scratch := make([]byte, chunker.MaxSize)
-	chunk, err := c.ch.Next(scratch)
-	if err != nil {
-		return Chunk{}, err
-	}
-	return (Chunk)(chunk), nil
+// Next reads the next chunk into buf, which must be at least maxSize bytes.
+func (c *Chunker) Next(buf []byte) (Chunk, error) {
+	return c.ch.Next(buf)
 }

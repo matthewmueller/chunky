@@ -2,7 +2,7 @@
 
 [![Go Reference](https://pkg.go.dev/badge/github.com/matthewmueller/chunky.svg)](https://pkg.go.dev/github.com/matthewmueller/chunky)
 
-Chunky uploads directories to remote servers and keeps every version, like rsync with history. Uploads only send the files that changed, and content-defined chunking keeps a repository of every version smaller than the original directory.
+Chunky uploads directories to remote servers and keeps every version, like rsync with history. Content-addressed objects and FastCDC chunking send only changed files and chunks, deduplicate renames and copies, and keep checkouts streaming with low memory.
 
 ![Chunky](https://github.com/user-attachments/assets/eb0c85c0-4c15-4032-b656-bcc48eaa01d2)
 
@@ -14,13 +14,13 @@ go install github.com/matthewmueller/chunky/cmd/chunky@latest
 
 ## Example
 
-Upload the current directory to a repository over SFTP:
+Upload the current directory to a repository over SFTP or HTTP:
 
 ```sh
 chunky upload . vagrant@127.0.0.1:2222/my-repo
 ```
 
-List the versions, tag one and download it:
+List the versions, tag one, download it, and garbage collect old commits:
 
 ```sh
 $ chunky list vagrant@127.0.0.1:2222/my-repo
@@ -29,6 +29,7 @@ $ chunky list vagrant@127.0.0.1:2222/my-repo
 
 $ chunky tag --revision 3LJWixXt1Zjt16Y3yVkgvXMqBLI vagrant@127.0.0.1:2222/my-repo v0.0.1
 $ chunky download --revision v0.0.1 vagrant@127.0.0.1:2222/my-repo my-repo-v1
+$ chunky gc vagrant@127.0.0.1:2222/my-repo
 ```
 
 ## CLI Reference
@@ -41,6 +42,7 @@ Commands:
   cat       show a file
   create    create a new repository
   download  download a directory from a repository
+  gc        remove unreferenced commits and objects
   list      list uploads to a repository
   show      show a revision
   tag       tag a commit
@@ -49,13 +51,12 @@ Commands:
 
 Advanced Commands:
   cat-commit   show a commit
-  cat-pack     show a pack
   cat-tag      show a tag
 ```
 
-Uploads read the repository's tagged commits and only send files they don't contain. Tag the versions you might roll back to, so their files aren't sent again, and delete tags you no longer need with `chunky tag --delete`, so uploads stop reading them.
-
 A tag keeps its history: each `chunky tag` or `chunky upload --tags` appends the commit, when it was tagged and who tagged it, so a tag doubles as a release log. `latest` only names the newest upload. `chunky cat-tag` prints it, and `ListTags` returns it as `Tag.History`.
+
+`chunky gc` keeps the newest 10 commits per tag (configurable with `--keep`) and removes unreferenced commits and objects older than 1 hour (`--grace`).
 
 ## API Reference
 
@@ -63,7 +64,11 @@ Upload and download with any repository:
 
 ```go
 chky := chunky.New(logs.Default())
-repo := local.New(virt.OS("/var/lib/my-repo"))
+repo, err := local.Open("/var/lib/my-repo")
+if err != nil {
+	return err
+}
+defer repo.Close()
 
 revision, err := chky.Upload(ctx, &chunky.Upload{
 	From: virt.OS("."),
@@ -79,28 +84,40 @@ err = chky.Download(ctx, &chunky.Download{
 
 ### Repositories
 
-- `repos/local`: a directory on this machine
+- `repos/local`: a local directory confined with `os.Root`
+- `repos/http`: a repository served over HTTP (`Handler`) or any byte stream (`ServeStream` / `DialStream`)
 - `repos/sftp`: a directory on a remote machine over SFTP
-- `repos/http`: a repository served by `http.Handler`
 
 Serve a repository over HTTP. `Handler` doesn't authenticate requests, so put your own auth and TLS in front of it:
 
 ```go
-repo := local.New(virt.OS("/var/lib/my-repo"))
+repo, err := local.Open("/var/lib/my-repo")
 http.Handle("/repo/", http.StripPrefix("/repo", http_repo.Handler(repo)))
 
 // On the client
-repo := http_repo.New("https://example.com/repo")
+remote := http_repo.New("https://example.com/repo")
+```
+
+Or serve and dial the same HTTP protocol over a single byte stream (such as an SSH session's stdin and stdout):
+
+```go
+// On the host
+http_repo.ServeStream(ctx, repo, os.Stdin, os.Stdout)
+
+// On the client
+remote := http_repo.DialStream(dialSSH)
+defer remote.Close()
 ```
 
 New backends implement `repos.Repo`:
 
 ```go
 type Repo interface {
-	Upload(ctx context.Context, file *File) error
-	Download(ctx context.Context, path string) (*File, error)
-	ReadDir(dir string) ([]fs.DirEntry, error)
-	RemoveAll(path string) error
+	Open(ctx context.Context, path string) (io.ReadCloser, error)
+	Write(ctx context.Context, path string, r io.Reader) error
+	Stat(ctx context.Context, path string) (fs.FileInfo, error)
+	ReadDir(ctx context.Context, dir string) ([]fs.DirEntry, error)
+	Remove(ctx context.Context, path string) error
 	Close() error
 }
 ```

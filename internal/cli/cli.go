@@ -17,6 +17,7 @@ import (
 	"github.com/matthewmueller/chunky/internal/humanize"
 	"github.com/matthewmueller/chunky/internal/tags"
 	"github.com/matthewmueller/chunky/repos"
+	http_repo "github.com/matthewmueller/chunky/repos/http"
 	"github.com/matthewmueller/chunky/repos/local"
 	"github.com/matthewmueller/chunky/repos/sftp"
 	"github.com/matthewmueller/logs"
@@ -63,33 +64,36 @@ type CLI struct {
 	chunky *chunky.Client
 }
 
-func (c *CLI) loadRepo(path string) (repos.Repo, error) {
-	url, err := repos.Parse(path)
+func (c *CLI) loadRepo(repoPath string) (repos.Repo, error) {
+	u, err := repos.Parse(repoPath)
 	if err != nil {
 		return nil, fmt.Errorf("cli: parsing repo path: %w", err)
 	}
-	switch url.Scheme {
+	switch u.Scheme {
 	case "file":
-		return local.New(virt.OS(url.Path)), nil
+		return local.Open(u.Path)
+	case "http", "https":
+		return http_repo.New(u.String()), nil
 	case "sftp", "ssh":
-		return sftp.Dial(url)
+		return sftp.Dial(u)
 	default:
-		return nil, fmt.Errorf("cli: unsupported repo scheme: %s", url.Scheme)
+		return nil, fmt.Errorf("cli: unsupported repo scheme: %s", u.Scheme)
 	}
 }
 
-func (c *CLI) loadFS(path string) (repos.FS, error) {
-	url, err := repos.Parse(path)
+func (c *CLI) loadFS(fsPath string) (repos.FS, error) {
+	u, err := repos.Parse(fsPath)
 	if err != nil {
-		return nil, fmt.Errorf("cli: parsing repo path: %w", err)
+		return nil, fmt.Errorf("cli: parsing path: %w", err)
 	}
-	switch url.Scheme {
+	switch u.Scheme {
 	case "file":
-		return virt.OS(filepath.Join(c.Dir, url.Path)), nil
-	case "sftp", "ssh":
-		return sftp.Dial(url)
+		if filepath.IsAbs(u.Path) {
+			return virt.OS(u.Path), nil
+		}
+		return virt.OS(filepath.Join(c.Dir, u.Path)), nil
 	default:
-		return nil, fmt.Errorf("cli: unsupported repo scheme: %s", url.Scheme)
+		return nil, fmt.Errorf("cli: unsupported filesystem scheme: %s", u.Scheme)
 	}
 }
 
@@ -120,14 +124,11 @@ func formatTag(writer io.Writer, color color.Writer, tag *tags.Tag) {
 		return
 	}
 
-	// Show when the newest commit was tagged
 	b.WriteString("\t")
 	b.WriteString(color.Dim(humanize.Time(tag.History[len(tag.History)-1].At)))
 
-	// List each commit, up to 5
 	b.WriteString("\t[")
 	history := tag.History
-	// If more than 5, only show last 5
 	if len(tag.History) > 5 {
 		history = tag.History[len(tag.History)-5:]
 	}
@@ -159,7 +160,7 @@ func (c *CLI) logger(logLevel string) (*slog.Logger, error) {
 	return log, nil
 }
 
-func (c *CLI) wrap(fn func(ctx context.Context) error) func(ctx context.Context) error {
+func (c *CLI) wrap(fn func(context.Context) error) func(context.Context) error {
 	return func(ctx context.Context) (err error) {
 		c.log, err = c.logger(c.logLevel)
 		if err != nil {
@@ -188,10 +189,9 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		cmd.Run(c.wrap(func(ctx context.Context) error {
 			return c.Upload(ctx, in)
 		}))
-
 	}
 
-	{ // download <from> <to> <revision> [subpaths...]
+	{ // download <from> <to>
 		in := &Download{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
@@ -199,7 +199,7 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		}))
 	}
 
-	{ // versions <repo>
+	{ // list <repo>
 		in := &List{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
@@ -207,7 +207,7 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		}))
 	}
 
-	{ // show <repo> <revision>
+	{ // show <repo>
 		in := &Show{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
@@ -215,7 +215,7 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		}))
 	}
 
-	{ // cat <repo> <revision> <path>
+	{ // cat <repo> <path>
 		in := &Cat{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
@@ -223,15 +223,15 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		}))
 	}
 
-	{ // cat-pack <repo> <pack>
-		in := &CatPack{}
+	{ // gc <repo>
+		in := &GC{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
-			return c.CatPack(ctx, in)
+			return c.GC(ctx, in)
 		}))
 	}
 
-	{ // cat-commit <repo> <commit>
+	{ // cat-commit <repo>
 		in := &CatCommit{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {
@@ -247,7 +247,7 @@ func (c *CLI) Parse(ctx context.Context, args ...string) error {
 		}))
 	}
 
-	{ // tag <repo> <revision> <tag>
+	{ // tag <repo> <tag>
 		in := &Tag{}
 		cmd := in.command(cli)
 		cmd.Run(c.wrap(func(ctx context.Context) error {

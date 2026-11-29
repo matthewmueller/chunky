@@ -16,11 +16,11 @@ import (
 	"github.com/matthewmueller/chunky/repos"
 )
 
-const kiB = 1024
-const miB = 1024 * kiB
+// ErrUnsupportedFormat is returned when a repository uses an incompatible format.
+var ErrUnsupportedFormat = repos.ErrUnsupportedFormat
 
-// DefaultConcurrency returns the default number of concurrent downloads
-var DefaultConcurrency = runtime.NumCPU() * 2
+// DefaultConcurrency is the default number of concurrent workers.
+var DefaultConcurrency = runtime.NumCPU()
 
 func New(log *slog.Logger) *Client {
 	return &Client{log}
@@ -45,10 +45,10 @@ func (in *FindCommit) validate() (err error) {
 	return err
 }
 
-// Commit represents a commit
+// Commit represents a commit snapshot.
 type Commit = commits.Commit
 
-// FindCommit finds a commit in a repository by a commit id or tag
+// FindCommit finds a commit in a repository by a commit id or tag.
 func (c *Client) FindCommit(ctx context.Context, in *FindCommit) (*Commit, error) {
 	if err := in.validate(); err != nil {
 		return nil, err
@@ -67,11 +67,11 @@ func (in *ListTags) validate() (err error) {
 	return err
 }
 
-// Tag lists every commit it has named, oldest first
+// Tag lists every commit it has named, oldest first.
 type Tag = tags.Tag
 
 // Tagged is one entry in a tag's history: the commit, and when and by whom
-// it was tagged
+// it was tagged.
 type Tagged = tags.Tagged
 
 func (c *Client) ListTags(ctx context.Context, in *ListTags) ([]*Tag, error) {
@@ -89,7 +89,7 @@ type TagRevision struct {
 	User string
 }
 
-// TagRevision appends a revision to a tag's history
+// TagRevision appends a revision to a tag's history.
 func (c *Client) TagRevision(ctx context.Context, in *TagRevision) (err error) {
 	if in.User == "" {
 		if in.User, err = currentUser(); err != nil {
@@ -97,7 +97,6 @@ func (c *Client) TagRevision(ctx context.Context, in *TagRevision) (err error) {
 		}
 	}
 
-	// Check that the commit exists
 	commit, err := commits.Read(ctx, in.Repo, in.Revision)
 	if err != nil {
 		return fmt.Errorf("unable to read commit for %s: %w", in.Revision, err)
@@ -119,32 +118,29 @@ func (in *DeleteTag) validate() (err error) {
 	if in.Repo == nil {
 		err = errors.Join(err, errors.New("missing 'repo'"))
 	}
-	// The tag names a file in tags/, so it can't be a path to anything else
 	if in.Tag == "" || in.Tag == "." || in.Tag == ".." || strings.Contains(in.Tag, "/") {
 		err = errors.Join(err, fmt.Errorf("invalid tag %q", in.Tag))
 	}
 	return err
 }
 
-// DeleteTag removes a tag and its history. The commits it named stay in the
-// repository, but uploads stop reading them. Deleting a missing tag is not an
-// error.
+// DeleteTag removes a tag and its history. Deleting a missing tag is not an error.
 func (c *Client) DeleteTag(ctx context.Context, in *DeleteTag) error {
 	if err := in.validate(); err != nil {
 		return err
 	}
-	return in.Repo.RemoveAll(path.Join("tags", in.Tag))
+	return in.Repo.Remove(ctx, path.Join("tags", in.Tag))
 }
 
 // currentUser returns the current user's full name, or their username when
-// the name isn't set
+// the name isn't set.
 func currentUser() (string, error) {
-	user, err := user.Current()
+	u, err := user.Current()
 	if err != nil {
 		return "", fmt.Errorf("missing user and getting current user failed with: %w", err)
 	}
-	if user.Name != "" {
-		return user.Name, nil
+	if u.Name != "" {
+		return u.Name, nil
 	}
-	return user.Username, nil
+	return u.Username, nil
 }

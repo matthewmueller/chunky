@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"io/fs"
 
 	"github.com/livebud/cli"
 	"github.com/matthewmueller/chunky/repos"
@@ -24,26 +23,10 @@ func (c *CLI) Create(ctx context.Context, in *Create) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
-	// Create the repository
-	if err := repo.Upload(ctx, &repos.File{
-		Path: "commits",
-		Mode: fs.ModeDir | 0755,
-	}); err != nil {
-		return fmt.Errorf("cli: unable to create commits/ directory: %w", err)
+	if err := repos.Create(ctx, repo); err != nil {
+		return fmt.Errorf("cli: unable to create repository: %w", err)
 	}
-	if err := repo.Upload(ctx, &repos.File{
-		Path: "packs",
-		Mode: fs.ModeDir | 0755,
-	}); err != nil {
-		return fmt.Errorf("cli: unable to create packs/ directory: %w", err)
-	}
-	if err := repo.Upload(ctx, &repos.File{
-		Path: "tags",
-		Mode: fs.ModeDir | 0755,
-	}); err != nil {
-		return fmt.Errorf("cli: unable to create tags/ directory: %w", err)
-	}
-
 	return nil
 }

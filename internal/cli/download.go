@@ -31,6 +31,7 @@ func (c *CLI) Download(ctx context.Context, in *Download) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
 	// Load the virtual filesystem to download into
 	to, err := c.loadFS(in.To)

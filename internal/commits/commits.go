@@ -1,10 +1,8 @@
 package commits
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
-	"encoding/gob"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,8 +10,9 @@ import (
 	"io"
 	"io/fs"
 	"path"
-	"path/filepath"
-	"sort"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/klauspost/compress/zstd"
@@ -28,6 +27,7 @@ func New(user string, createdAt time.Time) *Commit {
 		id:        ksuid.New().String(),
 		user:      user,
 		createdAt: createdAt,
+		byPath:    map[string]int{},
 	}
 }
 
@@ -37,34 +37,39 @@ type Commit struct {
 	createdAt time.Time
 	size      uint64
 	files     []*File
+	byPath    map[string]int
 }
 
-func (c *Commit) Files() (files []*File) {
+// File is one entry in a commit manifest. It references content-addressed
+// objects by hash only, never by physical storage location.
+type File struct {
+	Path    string      `json:"path"`
+	Mode    fs.FileMode `json:"mode"`
+	Size    int64       `json:"size,omitempty"`
+	ModTime int64       `json:"modtime,omitempty"`
+	// Hash is the sha256 hex digest of the raw file bytes. Empty for symlinks
+	// and zero-byte regular files.
+	Hash string `json:"hash,omitempty"`
+	// Chunks lists the ordered chunk hashes for files larger than MaxChunkSize.
+	// Omitted when the file is stored as a single object at Hash.
+	Chunks []string `json:"chunks,omitempty"`
+	// Link holds the target path for symlinks (stored inline, no object needed).
+	Link string `json:"link,omitempty"`
+}
+
+// ObjectHashes returns the object hashes required to reconstruct this file.
+func (f *File) ObjectHashes() []string {
+	if len(f.Chunks) > 0 {
+		return f.Chunks
+	}
+	if f.Hash != "" {
+		return []string{f.Hash}
+	}
+	return nil
+}
+
+func (c *Commit) Files() []*File {
 	return c.files
-}
-
-type Pack struct {
-	ID    string
-	Files []*File
-}
-
-func (c *Commit) Packs() (packs []*Pack) {
-	packMap := make(map[string]*Pack)
-	for _, file := range c.files {
-		pack, ok := packMap[file.PackId]
-		if !ok {
-			pack = &Pack{ID: file.PackId}
-			packMap[file.PackId] = pack
-		}
-		pack.Files = append(pack.Files, file)
-	}
-	for _, pack := range packMap {
-		packs = append(packs, pack)
-	}
-	sort.Slice(packs, func(i, j int) bool {
-		return packs[i].ID < packs[j].ID
-	})
-	return packs
 }
 
 func (c *Commit) ID() string {
@@ -79,11 +84,43 @@ func (c *Commit) CreatedAt() time.Time {
 }
 
 func (c *Commit) Size() uint64 {
-	return uint64(c.size)
+	return c.size
 }
 
 func (c *Commit) User() string {
 	return c.user
+}
+
+func (c *Commit) Add(file *File) {
+	if c.byPath == nil {
+		c.byPath = make(map[string]int, len(c.files))
+		for i, f := range c.files {
+			c.byPath[f.Path] = i
+		}
+	}
+	if _, exists := c.byPath[file.Path]; exists {
+		return
+	}
+	c.byPath[file.Path] = len(c.files)
+	c.files = append(c.files, file)
+	if file.Size > 0 {
+		c.size += uint64(file.Size)
+	}
+}
+
+func (c *Commit) File(fpath string) (*File, bool) {
+	if c.byPath != nil {
+		if idx, ok := c.byPath[fpath]; ok {
+			return c.files[idx], true
+		}
+		return nil, false
+	}
+	for _, f := range c.files {
+		if f.Path == fpath {
+			return f, true
+		}
+	}
+	return nil, false
 }
 
 type commitState struct {
@@ -95,45 +132,42 @@ type commitState struct {
 	Files     []*File   `json:"files,omitempty"`
 }
 
-func (c *commitState) Verify() error {
-	checksum := sha256.New()
-	for _, file := range c.Files {
-		checksum.Write([]byte(file.Id))
+func computeChecksum(files []*File) string {
+	h := sha256.New()
+	for _, f := range files {
+		h.Write([]byte(f.Path))
+		h.Write([]byte{0})
+		h.Write([]byte(strconv.FormatUint(uint64(f.Mode), 8)))
+		h.Write([]byte{0})
+		h.Write([]byte(strconv.FormatInt(f.Size, 10)))
+		h.Write([]byte{0})
+		h.Write([]byte(f.Hash))
+		h.Write([]byte{0})
+		h.Write([]byte(f.Link))
+		h.Write([]byte{'\n'})
 	}
-	if c.Checksum != hex.EncodeToString(checksum.Sum(nil)) {
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (c *commitState) Verify() error {
+	if c.Checksum != computeChecksum(c.Files) {
 		return fmt.Errorf("commits: checksum mismatch")
 	}
 	return nil
 }
 
-type File struct {
-	Path   string `json:"path,omitempty"`
-	Size   uint64 `json:"size,omitempty"`
-	Id     string `json:"id,omitempty"`
-	PackId string `json:"pack_id,omitempty"`
-}
-
-func (c *Commit) Add(file *File) {
-	if _, ok := c.File(file.Path); ok {
-		return
-	}
-	c.files = append(c.files, file)
-	c.size += file.Size
-}
-
 func (c *Commit) state() *commitState {
-	checksum := sha256.New()
-	files := c.Files()
-	for _, file := range files {
-		checksum.Write([]byte(file.Id))
-	}
+	files := slices.Clone(c.files)
+	slices.SortFunc(files, func(a, b *File) int {
+		return strings.Compare(a.Path, b.Path)
+	})
 	return &commitState{
 		ID:        c.id,
 		User:      c.user,
 		CreatedAt: c.createdAt,
-		Checksum:  hex.EncodeToString(checksum.Sum(nil)),
+		Checksum:  computeChecksum(files),
 		Size:      c.size,
-		Files:     c.files,
+		Files:     files,
 	}
 }
 
@@ -144,42 +178,38 @@ func (c *Commit) Encode(w io.Writer) error {
 }
 
 func (c *Commit) Pack() ([]byte, error) {
-	out := new(bytes.Buffer)
-	writer, err := zstd.NewWriter(out)
+	raw, err := json.Marshal(c.state())
+	if err != nil {
+		return nil, fmt.Errorf("commits: unable to encode commit: %w", err)
+	}
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
 	if err != nil {
 		return nil, err
 	}
-	enc := gob.NewEncoder(writer)
-	if err := enc.Encode(c.state()); err != nil {
-		return nil, err
-	}
-	if err := writer.Close(); err != nil {
-		return nil, err
-	}
-	return out.Bytes(), nil
-}
-
-func (c *Commit) File(path string) (*File, bool) {
-	for _, file := range c.files {
-		if file.Path == path {
-			return file, true
-		}
-	}
-	return nil, false
+	defer enc.Close()
+	return enc.EncodeAll(raw, nil), nil
 }
 
 func Unpack(data []byte) (*Commit, error) {
-	reader, err := zstd.NewReader(bytes.NewReader(data))
+	dec, err := zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderLowmem(true))
 	if err != nil {
 		return nil, fmt.Errorf("commits: unable to create zstd reader: %w", err)
 	}
-	dec := gob.NewDecoder(reader)
+	defer dec.Close()
+	raw, err := dec.DecodeAll(data, nil)
+	if err != nil {
+		return nil, fmt.Errorf("commits: unable to decompress commit: %w", err)
+	}
 	var state commitState
-	if err := dec.Decode(&state); err != nil {
+	if err := json.Unmarshal(raw, &state); err != nil {
 		return nil, fmt.Errorf("commits: unable to decode commit: %w", err)
 	}
 	if err := state.Verify(); err != nil {
 		return nil, fmt.Errorf("commits: error verifying commit: %w", err)
+	}
+	byPath := make(map[string]int, len(state.Files))
+	for i, f := range state.Files {
+		byPath[f.Path] = i
 	}
 	return &Commit{
 		id:        state.ID,
@@ -187,27 +217,29 @@ func Unpack(data []byte) (*Commit, error) {
 		createdAt: state.CreatedAt,
 		size:      state.Size,
 		files:     state.Files,
+		byPath:    byPath,
 	}, nil
 }
 
-func read(ctx context.Context, repo repos.Repo, path string) (*Commit, error) {
-	commitFile, err := repos.Download(ctx, repo, path)
+func read(ctx context.Context, repo repos.Repo, fpath string) (*Commit, error) {
+	data, err := repos.ReadFile(ctx, repo, fpath)
 	if err != nil {
 		return nil, err
 	}
-	return Unpack(commitFile.Data)
+	return Unpack(data)
 }
 
-// Read a commit by its id or by a tag
+// Read reads a commit by its id or by a tag name.
 func Read(ctx context.Context, repo repos.Repo, revision string) (*Commit, error) {
+	if err := repos.CheckFormat(ctx, repo); err != nil {
+		return nil, err
+	}
 	commit, err := read(ctx, repo, path.Join("commits", revision))
 	if nil == err {
 		return commit, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return nil, fmt.Errorf("commits: unable to read commit %q: %w", revision, err)
 	}
-	// Not a commit id, so read the tag, which lists its commits with the newest
-	// last
 	tag, err := tags.Read(ctx, repo, revision)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
@@ -222,22 +254,34 @@ func Read(ctx context.Context, repo repos.Repo, revision string) (*Commit, error
 	return commit, nil
 }
 
-func ReadAll(ctx context.Context, repo repos.Repo) (commits []*Commit, err error) {
-	des, err := repo.ReadDir("commits")
+// ReadAll reads all commits in the repository, newest first.
+func ReadAll(ctx context.Context, repo repos.Repo) (list []*Commit, err error) {
+	if err := repos.CheckFormat(ctx, repo); err != nil {
+		return nil, err
+	}
+	des, err := repo.ReadDir(ctx, "commits")
 	if err != nil {
 		return nil, fmt.Errorf("commits: unable to read commits directory: %w", err)
 	}
 	for _, de := range des {
-		fpath := filepath.Join("commits", de.Name())
+		if de.IsDir() {
+			continue
+		}
+		fpath := path.Join("commits", de.Name())
 		commit, err := read(ctx, repo, fpath)
 		if err != nil {
 			return nil, fmt.Errorf("commits: unable to read commit %q: %w", fpath, err)
 		}
-		commits = append(commits, commit)
+		list = append(list, commit)
 	}
-	// Sort by newest first
-	sort.Slice(commits, func(i, j int) bool {
-		return commits[i].createdAt.After(commits[j].createdAt)
+	slices.SortFunc(list, func(a, b *Commit) int {
+		if a.createdAt.After(b.createdAt) {
+			return -1
+		}
+		if a.createdAt.Before(b.createdAt) {
+			return 1
+		}
+		return strings.Compare(b.id, a.id)
 	})
-	return commits, nil
+	return list, nil
 }

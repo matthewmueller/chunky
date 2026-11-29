@@ -24,6 +24,7 @@ func (c *CLI) CatCommit(ctx context.Context, in *CatCommit) error {
 	if err != nil {
 		return err
 	}
+	defer repo.Close()
 
 	commit, err := commits.Read(ctx, repo, in.Revision)
 	if err != nil {
