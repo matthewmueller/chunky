@@ -241,3 +241,48 @@ func ReadAll(ctx context.Context, repo repos.Repo) (commits []*Commit, err error
 	})
 	return commits, nil
 }
+
+// Indexer is a repo that indexes itself, like one over HTTP whose server has
+// the repository on disk, which saves reading each tag and commit over the
+// network
+type Indexer interface {
+	Index(ctx context.Context) ([]*File, error)
+}
+
+// Index lists the files in the newest commit of each of the repo's tags. Older
+// versions aren't indexed, so their files are sent again unless a tag still
+// names them.
+func Index(ctx context.Context, repo repos.Repo) ([]*File, error) {
+	if indexer, ok := repo.(Indexer); ok {
+		return indexer.Index(ctx)
+	}
+	allTags, err := tags.ReadAll(ctx, repo)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("commits: unable to read tags: %w", err)
+	}
+	var files []*File
+	read := map[string]bool{}
+	// Tags mostly share their files, which are only listed once
+	listed := map[[2]string]bool{}
+	for _, tag := range allTags {
+		commitId := tag.Newest()
+		if read[commitId] {
+			continue
+		}
+		read[commitId] = true
+		commit, err := Read(ctx, repo, commitId)
+		if err != nil {
+			return nil, fmt.Errorf("commits: unable to read commit %s for tag %q: %w", commitId, tag.Name, err)
+		}
+		for _, file := range commit.Files() {
+			if key := [2]string{file.Path, file.Id}; !listed[key] {
+				listed[key] = true
+				files = append(files, file)
+			}
+		}
+	}
+	return files, nil
+}

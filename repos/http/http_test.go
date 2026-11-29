@@ -8,6 +8,9 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/matryer/is"
@@ -77,6 +80,51 @@ func TestUploadDownload(t *testing.T) {
 	stat, err := toFs.Lstat("dir/c.txt")
 	is.NoErr(err)
 	is.Equal(stat.Mode(), fs.FileMode(0755))
+}
+
+func TestIndex(t *testing.T) {
+	is := is.New(t)
+	ctx := context.Background()
+	dir := t.TempDir()
+	handler := http_repo.Handler(local.New(virt.OS(dir)))
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Method+" "+r.URL.RequestURI())
+		mu.Unlock()
+		handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(server.Close)
+	repo := http_repo.New(server.URL)
+	repo.Client = server.Client()
+	chky := chunky.New(logs.Default())
+	upload := func(b string, tags ...string) string {
+		revision, err := chky.Upload(ctx, &chunky.Upload{
+			From: virt.Tree{
+				"a.txt": &virt.File{Data: []byte("a"), Mode: 0644},
+				"b.txt": &virt.File{Data: []byte(b), Mode: 0644},
+			},
+			To:   repo,
+			Tags: tags,
+		})
+		is.NoErr(err)
+		return revision
+	}
+	upload("b", "v1")
+	upload("b2", "v2")
+	packs, err := os.ReadDir(filepath.Join(dir, "packs"))
+	is.NoErr(err)
+	is.Equal(len(packs), 2)
+
+	// The server reads its tags and commits, so the upload doesn't. v1 still
+	// names the first version, so nothing is sent.
+	requests = nil
+	revision := upload("b")
+	is.Equal(requests, []string{"GET /?index", "PUT /commits/" + revision, "PUT /tags/latest"})
+	packs, err = os.ReadDir(filepath.Join(dir, "packs"))
+	is.NoErr(err)
+	is.Equal(len(packs), 2)
 }
 
 func TestNotExist(t *testing.T) {

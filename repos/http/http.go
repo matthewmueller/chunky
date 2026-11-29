@@ -16,6 +16,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+	"github.com/matthewmueller/chunky/internal/commits"
 	"github.com/matthewmueller/chunky/repos"
 	"github.com/matthewmueller/virt"
 )
@@ -51,6 +53,7 @@ type Repo struct {
 }
 
 var _ repos.Repo = (*Repo)(nil)
+var _ commits.Indexer = (*Repo)(nil)
 
 func (r *Repo) Upload(ctx context.Context, file *repos.File) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, r.fileUrl(file.Path), bytes.NewReader(file.Data))
@@ -103,6 +106,34 @@ func (r *Repo) ReadDir(dir string) ([]fs.DirEntry, error) {
 		des[i] = entry
 	}
 	return des, nil
+}
+
+// Index lists the files in the newest commit of each of the repository's
+// tags. The server reads them from its own repository, so it's one request
+// however many tags there are.
+func (r *Repo) Index(ctx context.Context) ([]*commits.File, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, r.url+"?index", nil)
+	if err != nil {
+		return nil, fmt.Errorf("http: unable to create index request: %w", err)
+	}
+	res, err := r.do(req)
+	if err != nil {
+		return nil, fmt.Errorf("http: unable to index the repository: %w", err)
+	}
+	decoder, err := zstd.NewReader(nil)
+	if err != nil {
+		return nil, fmt.Errorf("http: unable to decompress the index: %w", err)
+	}
+	defer decoder.Close()
+	data, err := decoder.DecodeAll(res.body, nil)
+	if err != nil {
+		return nil, fmt.Errorf("http: unable to decompress the index: %w", err)
+	}
+	var files []*commits.File
+	if err := json.Unmarshal(data, &files); err != nil {
+		return nil, fmt.Errorf("http: unable to decode the index: %w", err)
+	}
+	return files, nil
 }
 
 func (r *Repo) RemoveAll(fpath string) error {
@@ -180,7 +211,7 @@ func (r *Repo) do(req *http.Request) (*response, error) {
 }
 
 // Handler serves the repository to Repo. A path with a trailing slash lists
-// that directory.
+// that directory, and ?index lists the files in its tagged commits.
 func Handler(repo repos.Repo) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		fpath := strings.TrimPrefix(r.URL.Path, "/")
@@ -194,6 +225,8 @@ func Handler(repo repos.Repo) http.Handler {
 		}
 		var err error
 		switch {
+		case r.Method == http.MethodGet && r.URL.RawQuery == "index":
+			err = serveIndex(r.Context(), w, repo)
 		case r.Method == http.MethodGet && dir:
 			err = serveDir(w, repo, fpath)
 		case r.Method == http.MethodGet:
@@ -213,6 +246,24 @@ func Handler(repo repos.Repo) http.Handler {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 		}
 	})
+}
+
+func serveIndex(ctx context.Context, w http.ResponseWriter, repo repos.Repo) error {
+	files, err := commits.Index(ctx, repo)
+	if err != nil {
+		return err
+	}
+	data, err := json.Marshal(files)
+	if err != nil {
+		return err
+	}
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Content-Type", "application/zstd")
+	_, err = w.Write(encoder.EncodeAll(data, nil))
+	return err
 }
 
 func serveDir(w http.ResponseWriter, repo repos.Repo, dir string) error {

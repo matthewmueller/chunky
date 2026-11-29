@@ -170,10 +170,19 @@ func (c *Client) Upload(ctx context.Context, in *Upload) (revision string, err e
 	log := logs.Scope(c.log)
 
 	// Index the files the repo's tagged commits already have
-	index, err := indexTags(ctx, log, in.To)
+	now := time.Now()
+	files, err := commits.Index(ctx, in.To)
 	if err != nil {
 		return "", err
 	}
+	index := map[string]*commits.File{}
+	for _, file := range files {
+		index[indexKey(file.Path, file.Id)] = file
+	}
+	log.Debug("indexed tagged commits",
+		slog.Int("files", len(index)),
+		slog.Duration("in", time.Since(now)),
+	)
 
 	createdAt := time.Now().UTC()
 	commit := commits.New(in.User, createdAt)
@@ -274,42 +283,6 @@ func (c *Client) Upload(ctx context.Context, in *Upload) (revision string, err e
 	}
 
 	return commitId, nil
-}
-
-// indexTags indexes the files in the newest commit of each of the repo's tags
-// by path and hash. Older versions aren't indexed, so their files are sent
-// again unless a tag still names them.
-func indexTags(ctx context.Context, log *slog.Logger, repo repos.Repo) (map[string]*commits.File, error) {
-	now := time.Now()
-	index := map[string]*commits.File{}
-	allTags, err := tags.ReadAll(ctx, repo)
-	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return index, nil
-		}
-		return nil, fmt.Errorf("unable to read tags: %w", err)
-	}
-	indexed := map[string]bool{}
-	for _, tag := range allTags {
-		commitId := tag.Newest()
-		if indexed[commitId] {
-			continue
-		}
-		indexed[commitId] = true
-		commit, err := commits.Read(ctx, repo, commitId)
-		if err != nil {
-			return nil, fmt.Errorf("unable to read commit %s for tag %q: %w", commitId, tag.Name, err)
-		}
-		for _, file := range commit.Files() {
-			index[indexKey(file.Path, file.Id)] = file
-		}
-	}
-	log.Debug("indexed tagged commits",
-		slog.Int("commits", len(indexed)),
-		slog.Int("files", len(index)),
-		slog.Duration("in", time.Since(now)),
-	)
-	return index, nil
 }
 
 func indexKey(path, hash string) string {
