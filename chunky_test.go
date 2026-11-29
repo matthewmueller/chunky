@@ -640,3 +640,33 @@ func BenchmarkMultiFileUploadDownload(b *testing.B) {
 		}
 	}
 }
+
+func TestDownloadNewDir(t *testing.T) {
+	is := is.New(t)
+	chky := chunky.New(logs.Default())
+	ctx := context.Background()
+
+	from := virt.Tree{
+		"go.mod":  &virt.File{Data: []byte("module app"), Mode: 0644},
+		"main.go": &virt.File{Data: []byte("package main"), Mode: 0644},
+	}
+	to := openLocal(t, t.TempDir())
+	_, err := chky.Upload(ctx, &chunky.Upload{From: from, To: to})
+	is.NoErr(err)
+
+	// Files only at the root, into a directory that doesn't exist yet
+	dir := filepath.Join(t.TempDir(), "deploys", "src")
+	err = chky.Download(ctx, &chunky.Download{
+		From:     to,
+		To:       virt.OS(dir),
+		Revision: "latest",
+	})
+	is.NoErr(err)
+
+	data, err := os.ReadFile(filepath.Join(dir, "go.mod"))
+	is.NoErr(err)
+	is.Equal(string(data), "module app")
+	data, err = os.ReadFile(filepath.Join(dir, "main.go"))
+	is.NoErr(err)
+	is.Equal(string(data), "package main")
+}

@@ -125,12 +125,10 @@ func (c *Client) Download(ctx context.Context, in *Download) error {
 }
 
 func createParentDirs(to repos.FS, files []*commits.File) error {
-	dirs := map[string]struct{}{}
+	// "." creates the target directory itself for files at the root
+	dirs := map[string]struct{}{".": {}}
 	for _, f := range files {
-		dir := filepath.Dir(f.Path)
-		if dir != "." && dir != "" {
-			dirs[dir] = struct{}{}
-		}
+		dirs[filepath.Dir(f.Path)] = struct{}{}
 	}
 	sorted := make([]string, 0, len(dirs))
 	for d := range dirs {
