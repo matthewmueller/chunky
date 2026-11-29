@@ -100,8 +100,7 @@ Or serve it over any stream, like an ssh session's stdin and stdout. The client 
 http_repo.ServeStream(ctx, repo, os.Stdin, os.Stdout)
 
 // On the client
-repo := http_repo.New("http://host")
-repo.Dial = func(ctx context.Context) (io.ReadWriteCloser, error) { ... }
+repo := http_repo.DialStream(func(ctx context.Context) (io.ReadWriteCloser, error) { ... })
 repo.MaxConns = 4
 defer repo.Close() // ends the streams
 ```

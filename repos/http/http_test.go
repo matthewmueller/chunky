@@ -138,13 +138,12 @@ func TestStream(t *testing.T) {
 	// Each stream is a net.Pipe served by its own ServeStream, like an ssh
 	// session running a server on the host
 	streams := new(errgroup.Group)
-	repo := http_repo.New("http://chunky")
-	repo.MaxConns = 2
-	repo.Dial = func(context.Context) (io.ReadWriteCloser, error) {
+	repo := http_repo.DialStream(func(context.Context) (io.ReadWriteCloser, error) {
 		client, server := net.Pipe()
 		streams.Go(func() error { return http_repo.ServeStream(ctx, host, server, server) })
 		return client, nil
-	}
+	})
+	repo.MaxConns = 2
 
 	from := virt.Tree{
 		"a.txt":     &virt.File{Data: []byte("a"), Mode: 0644},

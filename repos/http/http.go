@@ -29,18 +29,23 @@ func New(url string) *Repo {
 	return &Repo{url: strings.TrimSuffix(url, "/")}
 }
 
+// DialStream creates a repository served by ServeStream over the streams that
+// dial opens, e.g. ssh sessions running ServeStream on their stdin and stdout.
+// Each stream carries one request at a time.
+func DialStream(dial func(ctx context.Context) (io.ReadWriteCloser, error)) *Repo {
+	// The host is only a name, since every connection is a stream from dial
+	return &Repo{url: "http://stream", dial: dial}
+}
+
 type Repo struct {
-	// Client sends the requests, instead of a client built from Dial and
-	// MaxConns
+	// Client sends the requests, instead of a client that dials url's host,
+	// or the streams of DialStream, MaxConns at a time
 	Client *http.Client
-	// Dial opens a stream to a server running ServeStream, e.g. an ssh
-	// session's stdin and stdout, in place of a TCP connection to url's host.
-	// Each stream carries one request at a time.
-	Dial func(ctx context.Context) (io.ReadWriteCloser, error)
 	// MaxConns limits the connections open at once (default: unlimited)
 	MaxConns int
 
 	url    string
+	dial   func(ctx context.Context) (io.ReadWriteCloser, error)
 	once   sync.Once
 	client *http.Client
 }
@@ -126,11 +131,11 @@ func (r *Repo) httpClient() *http.Client {
 		}
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.MaxConnsPerHost = r.MaxConns
-		if r.Dial != nil {
+		if r.dial != nil {
 			// The stream already leads to the server
 			transport.Proxy = nil
 			transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				stream, err := r.Dial(ctx)
+				stream, err := r.dial(ctx)
 				if err != nil {
 					return nil, err
 				}
@@ -257,7 +262,7 @@ func uploadFile(r *http.Request, repo repos.Repo, fpath string) error {
 	})
 }
 
-// ServeStream serves the repository to a Repo with Dial over one stream, e.g.
+// ServeStream serves the repository to DialStream over one stream, e.g.
 // stdin and stdout, until the stream ends or ctx is canceled
 func ServeStream(ctx context.Context, repo repos.Repo, r io.Reader, w io.Writer) error {
 	listener := &streamListener{stream: &stream{Reader: r, Writer: w, done: make(chan struct{})}}
