@@ -112,9 +112,9 @@ func CheckFormat(ctx context.Context, repo Repo) error {
 	return nil
 }
 
-// Init writes the format marker if it isn't already present, after verifying
+// Create writes the format marker if it isn't already present, after verifying
 // the repo isn't an incompatible format.
-func Init(ctx context.Context, repo Repo) error {
+func Create(ctx context.Context, repo Repo) error {
 	if err := CheckFormat(ctx, repo); err != nil {
 		return err
 	}

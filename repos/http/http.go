@@ -27,57 +27,43 @@ import (
 
 // New creates a repository that talks to Handler at url.
 func New(rawUrl string) *Repo {
-	return &Repo{url: strings.TrimSuffix(rawUrl, "/")}
+	return &Repo{
+		Client: http.DefaultClient,
+		url:    strings.TrimSuffix(rawUrl, "/"),
+	}
 }
 
 // DialStream creates a repository served by ServeStream over the streams that
-// dial opens, e.g. an ssh session's stdin and stdout. Defaults to MaxConns=1
-// so HTTP/1.1 keep-alive reuses a single stream for Plan and Push.
+// dial opens, e.g. an ssh session's stdin and stdout. Uses a single keep-alive
+// connection so Plan and Push share one stream.
 func DialStream(dial func(ctx context.Context) (io.ReadWriteCloser, error)) *Repo {
-	return &Repo{url: "http://stream", dial: dial, MaxConns: 1}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxConnsPerHost = 1
+	tr.MaxIdleConnsPerHost = 1
+	// Payloads are already selectively zstd-compressed.
+	tr.DisableCompression = true
+	tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		rwc, err := dial(ctx)
+		if err != nil {
+			return nil, err
+		}
+		return streamConn{rwc}, nil
+	}
+	return &Repo{
+		Client: &http.Client{Transport: tr},
+		url:    "http://stream",
+	}
 }
 
 type Repo struct {
-	// Client overrides the default HTTP client.
+	// Client sends HTTP requests (default: http.DefaultClient for New, or a
+	// single-stream client for DialStream).
 	Client *http.Client
-	// MaxConns caps open connections (default: 1 for DialStream, unlimited for New).
-	MaxConns int
-
 	url    string
-	dial   func(ctx context.Context) (io.ReadWriteCloser, error)
-	once   sync.Once
-	client *http.Client
 }
 
 var _ repos.Repo = (*Repo)(nil)
 var _ repos.Pusher = (*Repo)(nil)
-
-func (r *Repo) httpClient() *http.Client {
-	if r.Client != nil {
-		return r.Client
-	}
-	r.once.Do(func() {
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		if r.MaxConns > 0 {
-			tr.MaxConnsPerHost = r.MaxConns
-			tr.MaxIdleConnsPerHost = r.MaxConns
-		}
-		if r.dial != nil {
-			tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
-				rwc, err := r.dial(ctx)
-				if err != nil {
-					return nil, err
-				}
-				return streamConn{rwc}, nil
-			}
-			// Disable compression negotiation on raw local/ssh streams; payloads
-			// are already selectively zstd-compressed.
-			tr.DisableCompression = true
-		}
-		r.client = &http.Client{Transport: tr}
-	})
-	return r.client
-}
 
 func (r *Repo) fileUrl(fpath string) string {
 	if fpath == "." || fpath == "" {
@@ -91,7 +77,7 @@ func (r *Repo) Open(ctx context.Context, fpath string) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to create open request for %q: %w", fpath, err)
 	}
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to open %q: %w", fpath, err)
 	}
@@ -107,7 +93,7 @@ func (r *Repo) Write(ctx context.Context, fpath string, from io.Reader) error {
 	if err != nil {
 		return fmt.Errorf("http: unable to create write request for %q: %w", fpath, err)
 	}
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return fmt.Errorf("http: unable to write %q: %w", fpath, err)
 	}
@@ -123,7 +109,7 @@ func (r *Repo) Stat(ctx context.Context, fpath string) (fs.FileInfo, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to create stat request for %q: %w", fpath, err)
 	}
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to stat %q: %w", fpath, err)
 	}
@@ -147,7 +133,7 @@ func (r *Repo) ReadDir(ctx context.Context, dir string) ([]fs.DirEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to create readdir request for %q: %w", dir, err)
 	}
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to read directory %q: %w", dir, err)
 	}
@@ -171,7 +157,7 @@ func (r *Repo) Remove(ctx context.Context, fpath string) error {
 	if err != nil {
 		return fmt.Errorf("http: unable to create remove request for %q: %w", fpath, err)
 	}
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return fmt.Errorf("http: unable to remove %q: %w", fpath, err)
 	}
@@ -193,7 +179,7 @@ func (r *Repo) Plan(ctx context.Context, hashes []string) ([]string, error) {
 		return nil, fmt.Errorf("http: unable to create plan request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/zstd")
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("http: unable to plan upload: %w", err)
 	}
@@ -215,7 +201,7 @@ func (r *Repo) Push(ctx context.Context, body io.Reader) (string, error) {
 		return "", fmt.Errorf("http: unable to create push request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/octet-stream")
-	res, err := r.httpClient().Do(req)
+	res, err := r.Client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("http: unable to push upload: %w", err)
 	}
@@ -232,8 +218,8 @@ func (r *Repo) Push(ctx context.Context, body io.Reader) (string, error) {
 
 // Close closes idle connections, ending any open DialStream sessions.
 func (r *Repo) Close() error {
-	if r.client != nil {
-		r.client.CloseIdleConnections()
+	if r.Client != nil {
+		r.Client.CloseIdleConnections()
 	}
 	return nil
 }
@@ -380,7 +366,7 @@ func handlePlan(ctx context.Context, w http.ResponseWriter, r *http.Request, rep
 }
 
 func handlePush(ctx context.Context, w http.ResponseWriter, r *http.Request, repo repos.Repo) error {
-	if err := repos.Init(ctx, repo); err != nil {
+	if err := repos.Create(ctx, repo); err != nil {
 		return err
 	}
 	sr, err := stream.NewReader(r.Body)

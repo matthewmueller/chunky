@@ -25,8 +25,8 @@ func (c *CLI) Create(ctx context.Context, in *Create) error {
 	}
 	defer repo.Close()
 
-	if err := repos.Init(ctx, repo); err != nil {
-		return fmt.Errorf("cli: unable to initialize repository: %w", err)
+	if err := repos.Create(ctx, repo); err != nil {
+		return fmt.Errorf("cli: unable to create repository: %w", err)
 	}
 	return nil
 }

@@ -195,6 +195,11 @@ func (c *Client) Upload(ctx context.Context, in *Upload) (string, error) {
 			return "", fmt.Errorf("unable to tag commit %q as %q: %w", commitId, name, err)
 		}
 	}
+	log.Debug("upload complete",
+		slog.String("commit", commitId),
+		slog.Uint64("size", commit.Size()),
+		slog.Duration("in", time.Since(now)),
+	)
 	return commitId, nil
 }
 
@@ -411,15 +416,20 @@ func pushStream(
 	log.Debug("planned upload",
 		slog.Int("total", len(hashes)),
 		slog.Int("missing", len(missing)),
+		slog.Int("reused", len(hashes)-len(missing)),
 		slog.Duration("in", time.Since(now)),
 	)
 
 	filePaths, grouped := groupMissingByFile(missing, sources)
 	pr, pw := io.Pipe()
 
+	pushStart := time.Now()
+	var rawBytes, wireBytes int64
 	writeErr := make(chan error, 1)
 	go func() {
-		err := writePushStream(ctx, from, filePaths, grouped, commitId, commitData, pw)
+		raw, wire, err := writePushStream(ctx, from, filePaths, grouped, commitId, commitData, pw)
+		rawBytes = raw
+		wireBytes = wire
 		pw.CloseWithError(err)
 		writeErr <- err
 	}()
@@ -437,6 +447,13 @@ func pushStream(
 	if gotId != commitId {
 		return fmt.Errorf("upload: server returned commit %q, expected %q", gotId, commitId)
 	}
+	log.Debug("pushed upload stream",
+		slog.String("commit", commitId),
+		slog.Int("objects", len(missing)),
+		slog.Int64("raw_bytes", rawBytes),
+		slog.Int64("wire_bytes", wireBytes),
+		slog.Duration("in", time.Since(pushStart)),
+	)
 	return nil
 }
 
@@ -448,20 +465,24 @@ func writePushStream(
 	commitId string,
 	commitData []byte,
 	w io.Writer,
-) error {
+) (rawBytes, wireBytes int64, err error) {
 	sw := stream.NewWriter(w)
 	var buf []byte
 	for _, fpath := range filePaths {
 		if err := ctx.Err(); err != nil {
-			return err
+			return rawBytes, wireBytes, err
 		}
 		if err := readChunks(from, fpath, grouped[fpath], &buf, func(hash string, raw []byte) error {
-			return sw.WriteFrame(stream.KindObject, hash, objects.Encode(raw))
+			encoded := objects.Encode(raw)
+			rawBytes += int64(len(raw))
+			wireBytes += int64(len(encoded))
+			return sw.WriteFrame(stream.KindObject, hash, encoded)
 		}); err != nil {
-			return err
+			return rawBytes, wireBytes, err
 		}
 	}
-	return sw.WriteFrame(stream.KindCommit, commitId, commitData)
+	wireBytes += int64(len(commitData))
+	return rawBytes, wireBytes, sw.WriteFrame(stream.KindCommit, commitId, commitData)
 }
 
 // pushDirect uploads directly to a non-Pusher Repo (local or sftp).
@@ -477,15 +498,25 @@ func pushDirect(
 	lim rate.Limiter,
 	concurrency int,
 ) error {
-	if err := repos.Init(ctx, to); err != nil {
+	if err := repos.Create(ctx, to); err != nil {
 		return err
 	}
 
+	planStart := time.Now()
 	missing, err := findMissingDirect(ctx, log, to, hashes)
 	if err != nil {
 		return err
 	}
+	log.Debug("planned direct upload",
+		slog.Int("total", len(hashes)),
+		slog.Int("missing", len(missing)),
+		slog.Int("reused", len(hashes)-len(missing)),
+		slog.Duration("in", time.Since(planStart)),
+	)
 
+	writeStart := time.Now()
+	var mu sync.Mutex
+	var rawBytes, storedBytes int64
 	filePaths, grouped := groupMissingByFile(missing, sources)
 	eg, gctx := errgroup.WithContext(ctx)
 	eg.SetLimit(concurrency)
@@ -496,6 +527,10 @@ func pushDirect(
 			var buf []byte
 			return readChunks(from, fpath, chunks, &buf, func(hash string, raw []byte) error {
 				encoded := objects.Encode(raw)
+				mu.Lock()
+				rawBytes += int64(len(raw))
+				storedBytes += int64(len(encoded))
+				mu.Unlock()
 				return to.Write(gctx, objects.Path(hash), rate.NewReader(gctx, bytes.NewReader(encoded), lim))
 			})
 		})
@@ -512,6 +547,13 @@ func pushDirect(
 	if err := tags.Set(ctx, to, "latest", tagged); err != nil {
 		return fmt.Errorf("unable to tag commit %q as latest: %w", commitId, err)
 	}
+	log.Debug("wrote direct upload",
+		slog.String("commit", commitId),
+		slog.Int("objects", len(missing)),
+		slog.Int64("raw_bytes", rawBytes),
+		slog.Int64("stored_bytes", storedBytes),
+		slog.Duration("in", time.Since(writeStart)),
+	)
 	return nil
 }
 

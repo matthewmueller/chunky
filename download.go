@@ -8,15 +8,18 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/matthewmueller/chunky/internal/commits"
 	"github.com/matthewmueller/chunky/internal/objects"
 	"github.com/matthewmueller/chunky/internal/rate"
 	"github.com/matthewmueller/chunky/repos"
+	"github.com/matthewmueller/logs"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -73,11 +76,25 @@ func (c *Client) Download(ctx context.Context, in *Download) error {
 	if err := in.validate(); err != nil {
 		return err
 	}
+	log := logs.Scope(c.log)
+	now := time.Now()
 
 	commit, err := commits.Read(ctx, in.From, in.Revision)
 	if err != nil {
 		return fmt.Errorf("download: unable to load commit %q: %w", in.Revision, err)
 	}
+
+	objectCount := 0
+	for _, f := range commit.Files() {
+		objectCount += len(f.ObjectHashes())
+	}
+	log.Debug("downloading revision",
+		slog.String("revision", in.Revision),
+		slog.String("commit", commit.ID()),
+		slog.Int("files", len(commit.Files())),
+		slog.Int("objects", objectCount),
+		slog.Uint64("size", commit.Size()),
+	)
 
 	// Pre-create deduplicated parent directories once so workers avoid
 	// redundant ENOENT retries and MkdirAll calls.
@@ -97,6 +114,13 @@ func (c *Client) Download(ctx context.Context, in *Download) error {
 	if err := eg.Wait(); err != nil {
 		return fmt.Errorf("download: unable to download revision %q: %w", in.Revision, err)
 	}
+	log.Debug("downloaded revision",
+		slog.String("commit", commit.ID()),
+		slog.Int("files", len(commit.Files())),
+		slog.Int("objects", objectCount),
+		slog.Uint64("size", commit.Size()),
+		slog.Duration("in", time.Since(now)),
+	)
 	return nil
 }
 

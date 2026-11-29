@@ -6,11 +6,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"log/slog"
+	"time"
 
 	"github.com/dustin/go-humanize"
 	"github.com/matthewmueller/chunky/internal/commits"
 	"github.com/matthewmueller/chunky/internal/rate"
 	"github.com/matthewmueller/chunky/repos"
+	"github.com/matthewmueller/logs"
 )
 
 type Cat struct {
@@ -55,6 +58,9 @@ func (c *Client) Cat(ctx context.Context, in *Cat) error {
 	if err := in.validate(); err != nil {
 		return err
 	}
+	log := logs.Scope(c.log)
+	now := time.Now()
+
 	commit, err := commits.Read(ctx, in.From, in.Revision)
 	if err != nil {
 		return fmt.Errorf("cat: unable to load commit %q: %w", in.Revision, err)
@@ -63,5 +69,15 @@ func (c *Client) Cat(ctx context.Context, in *Cat) error {
 	if !ok {
 		return fmt.Errorf("cat: file %q not found in revision %q: %w", in.Path, in.Revision, fs.ErrNotExist)
 	}
-	return streamFile(ctx, in.From, in.To, cf, rate.New(in.limitDownload))
+	if err := streamFile(ctx, in.From, in.To, cf, rate.New(in.limitDownload)); err != nil {
+		return err
+	}
+	log.Debug("cat file",
+		slog.String("commit", commit.ID()),
+		slog.String("path", in.Path),
+		slog.Int64("size", cf.Size),
+		slog.Int("objects", len(cf.ObjectHashes())),
+		slog.Duration("in", time.Since(now)),
+	)
+	return nil
 }

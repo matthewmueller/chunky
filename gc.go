@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"path"
 	"slices"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/matthewmueller/chunky/internal/commits"
 	"github.com/matthewmueller/chunky/internal/tags"
 	"github.com/matthewmueller/chunky/repos"
+	"github.com/matthewmueller/logs"
 )
 
 const (
@@ -58,6 +60,8 @@ func (c *Client) GC(ctx context.Context, in *GC) (*GCResult, error) {
 	if err := in.validate(); err != nil {
 		return nil, fmt.Errorf("gc: invalid input: %w", err)
 	}
+	log := logs.Scope(c.log)
+	now := time.Now()
 	if err := repos.CheckFormat(ctx, in.Repo); err != nil {
 		return nil, err
 	}
@@ -227,5 +231,15 @@ func (c *Client) GC(ctx context.Context, in *GC) (*GCResult, error) {
 		res.ReclaimedBytes += info.Size()
 	}
 
+	log.Debug("garbage collected repo",
+		slog.Int("keep", keep),
+		slog.Duration("grace", grace),
+		slog.Int("live_commits", len(liveCommits)),
+		slog.Int("live_objects", len(liveObjects)),
+		slog.Int("removed_commits", res.RemovedCommits),
+		slog.Int("removed_objects", res.RemovedObjects),
+		slog.Int64("reclaimed_bytes", res.ReclaimedBytes),
+		slog.Duration("in", time.Since(now)),
+	)
 	return res, nil
 }
