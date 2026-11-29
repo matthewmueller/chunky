@@ -1,3 +1,18 @@
+# 0.9.0 / 2026-11-29
+
+- add: content-addressed object storage (`objects/<h[0:2]>/<h[2:]>`) with selective zstd compression, rename/duplicate deduplication, and FastCDC chunk deduplication (`64KiB–512KiB`) for files larger than `MaxChunkSize`
+- add: `Client.GC` and `chunky gc` to sweep unreferenced commits, objects, and staging files older than `--grace` (default `1h`) while keeping the newest `--keep` commits per tag (default `10`)
+- add: `http.DialStream` and `http.ServeStream` to run the 2-RTT streaming HTTP upload protocol (`POST /v1/plan` + `POST /v1/push`) over a single byte stream such as an SSH session, plus `http://` and `https://` URL support in the CLI
+- add: `os.Root` confinement and atomic temp+rename writes in `repos/local` (`local.Open(dir)`)
+- fix: symlinks are stored inline via `Readlink` without opening their targets, so dangling and directory symlinks upload cleanly
+- fix: parallel file scanning with pooled buffers and streaming low-memory zstd downloads eliminate multi-hundred-MB heap spikes during uploads and checkouts
+- **BREAKING:** new repository format (`format: 2`) replaces `packs/` (`zstd(gob)`) with `objects/` and `zstd(json)` commits without `PackId`. Opening a legacy v0.8 repository returns `chunky.ErrUnsupportedFormat`
+- **BREAKING:** `repos.Repo` is now a streaming, context-aware interface (`Open`, `Write`, `Stat`, `ReadDir`, `Remove`, `Close`), replacing `Upload`, `Download`, `RemoveAll`, `*virt.File`, and `Chunky-Mode`
+- **BREAKING:** `local.New(virt.FS)` is replaced by `local.Open(dir string) (*Repo, error)`
+- **BREAKING:** HTTP protocol replaces `Chunky-Mode` / `GET /?index` with `POST /v1/plan` and streaming `POST /v1/push`
+- **BREAKING:** remove `Upload.MaxPackSize`, `Download.MaxCacheSize`, `Cat.MaxCacheSize`, `DefaultMaxCacheSize`, and `chunky cat-pack`
+- **BREAKING:** requires Go 1.26
+
 # 0.8.1 / 2026-11-14
 
 - add support for deleting tags
