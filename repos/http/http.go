@@ -300,17 +300,22 @@ func uploadFile(r *http.Request, repo repos.Repo, fpath string) error {
 	if err != nil {
 		return fmt.Errorf("http: unable to parse the mode of %q: %w", fpath, err)
 	}
+	// Only permissions and the directory bit, so clients can't create
+	// setuid files or other special files in the repository
+	fileMode := fs.FileMode(mode) & (fs.ModeDir | fs.ModePerm)
+	// A repo that can create the file as it arrives, like one on disk, doesn't
+	// have to hold a whole pack in memory. Files that exist, like tags, are
+	// read first so a request that fails partway leaves them as they were.
+	if creator, ok := repo.(repos.Creator); ok && !fileMode.IsDir() {
+		if err := creator.Create(r.Context(), fpath, fileMode, r.Body); !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
 	data, err := io.ReadAll(r.Body)
 	if err != nil {
 		return fmt.Errorf("http: unable to read %q: %w", fpath, err)
 	}
-	return repo.Upload(r.Context(), &repos.File{
-		Path: fpath,
-		Data: data,
-		// Only permissions and the directory bit, so clients can't create
-		// setuid files or other special files in the repository
-		Mode: fs.FileMode(mode) & (fs.ModeDir | fs.ModePerm),
-	})
+	return repo.Upload(r.Context(), &repos.File{Path: fpath, Data: data, Mode: fileMode})
 }
 
 // ServeStream serves the repository to DialStream over one stream, e.g.

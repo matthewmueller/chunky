@@ -3,6 +3,7 @@ package repos
 import (
 	"context"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"path/filepath"
@@ -55,6 +56,14 @@ type Repo interface {
 	RemoveAll(path string) error
 	// Close the repository
 	Close() error
+}
+
+// Creator is a Repo that can also create a file as it's read, without holding
+// it in memory
+type Creator interface {
+	// Create a file from a reader. It's an fs.ErrExist error if the file
+	// exists, and a file that fails partway isn't left behind.
+	Create(ctx context.Context, path string, mode fs.FileMode, from io.Reader) error
 }
 
 // Download a single file from the repository.
